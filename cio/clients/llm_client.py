@@ -45,24 +45,30 @@ CIRCUIT_BREAKER_COOLDOWN_SECONDS = 60
 
 # petrosa-cio#439: the LLM gateway reads the caller's remaining budget from this header and
 # refuses or expires a queued request it cannot start in time, instead of spending a scarce
-# provider slot on an answer CIO has stopped waiting for.
+# provider slot on an answer CIO has stopped waiting for. Only when CIO calls the gateway
+# (LLM_VIA_GATEWAY=true): on a direct provider path the header means nothing and the SDK's own
+# transient-error retries are the primary leg's only retries (review of #440).
 GATEWAY_DEADLINE_HEADER = "x-petrosa-deadline-ms"
+
+
+def _via_gateway() -> bool:
+    return os.environ.get("LLM_VIA_GATEWAY", "false").strip().lower() == "true"
 
 
 async def _acompletion_with_timeout(
     litellm_module: Any, *, call_timeout: float | None = None, **kwargs: Any
 ) -> Any:
     timeout = LLM_CALL_TIMEOUT_SECONDS if call_timeout is None else call_timeout
-    headers = dict(kwargs.pop("extra_headers", None) or {})
-    headers[GATEWAY_DEADLINE_HEADER] = str(max(1, int(timeout * 1000)))
-    # The SDK's own retries would resend the same deadline after part of it was spent, telling
-    # the gateway it has more time than this wait_for leaves (review of #440). CIO's retry and
-    # fallback legs each call this wrapper again with a fresh budget, so the SDK retries are off.
-    kwargs.setdefault("max_retries", 0)
+    if _via_gateway():
+        headers = dict(kwargs.pop("extra_headers", None) or {})
+        headers[GATEWAY_DEADLINE_HEADER] = str(max(1, int(timeout * 1000)))
+        kwargs["extra_headers"] = headers
+        # The SDK would resend the same deadline after part of it is spent; CIO's own retry and
+        # fallback legs re-enter this wrapper with a fresh budget instead.
+        kwargs.setdefault("max_retries", 0)
     return await asyncio.wait_for(
         litellm_module.acompletion(
             **kwargs,
-            extra_headers=headers,
             timeout=timeout,
         ),
         timeout=timeout,
