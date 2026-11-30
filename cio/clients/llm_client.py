@@ -55,6 +55,10 @@ async def _acompletion_with_timeout(
     timeout = LLM_CALL_TIMEOUT_SECONDS if call_timeout is None else call_timeout
     headers = dict(kwargs.pop("extra_headers", None) or {})
     headers[GATEWAY_DEADLINE_HEADER] = str(max(1, int(timeout * 1000)))
+    # The SDK's own retries would resend the same deadline after part of it was spent, telling
+    # the gateway it has more time than this wait_for leaves (review of #440). CIO's retry and
+    # fallback legs each call this wrapper again with a fresh budget, so the SDK retries are off.
+    kwargs.setdefault("max_retries", 0)
     return await asyncio.wait_for(
         litellm_module.acompletion(
             **kwargs,

@@ -25,6 +25,8 @@ async def test_the_call_budget_is_sent_as_the_gateway_deadline_header():
     (call,) = module.calls
     assert call["extra_headers"] == {"x-petrosa-deadline-ms": "7000"}
     assert call["timeout"] == 7.0
+    # review of #440: no SDK-level retries resending a stale deadline
+    assert call["max_retries"] == 0
 
 
 @pytest.mark.asyncio
@@ -51,3 +53,15 @@ async def test_the_default_budget_is_sent_when_no_timeout_is_given():
     (call,) = module.calls
     expected = str(int(llm_client.LLM_CALL_TIMEOUT_SECONDS * 1000))
     assert call["extra_headers"]["x-petrosa-deadline-ms"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_fractional_budget_is_sent_in_whole_milliseconds():
+    module = _Recorder()
+    await llm_client._acompletion_with_timeout(
+        module, call_timeout=0.0004, model="m", messages=[]
+    )
+    (call,) = module.calls
+    assert (
+        call["extra_headers"]["x-petrosa-deadline-ms"] == "1"
+    )  # never 0 (gateway ignores <= 0)
