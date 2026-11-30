@@ -1663,11 +1663,10 @@ async def test_a_policy_pause_after_a_resume_sends_the_escalated_expiry_433():
     entry = await registry.get("iceberg_detector")
     assert entry is not None and entry.flap_count == 1
     assert entry.min_pause_seconds == auto_resume.MIN_PAUSE_SECONDS * 2
-    assert put.await_count == 2  # the first-pause expiry, then the escalated one
-    aligned = put.await_args_list[1].kwargs["json"]["expires_at"]
-    assert (
-        abs(aligned - (entry.expires_at + auto_resume.UPSTREAM_BACKSTOP_SECONDS)) <= 1
-    )
+    # petrosa-cio#435: the escalated expiry goes in the first PUT; no throttled second PUT
+    put.assert_awaited_once()
+    sent = put.await_args.kwargs["json"]["expires_at"]
+    assert abs(sent - (entry.expires_at + auto_resume.UPSTREAM_BACKSTOP_SECONDS)) <= 2
 
 
 @pytest.mark.asyncio
@@ -1708,3 +1707,112 @@ def test_no_constant_1800_left_on_the_realtime_pause_path_422():
 
     source = inspect.getsource(router_module.OutputRouter)
     assert not re.search(r"timestamp\(\)\s*\+\s*1800", source)
+
+
+async def _route_with_registry(entry):
+    """Route a realtime PAUSE_STRATEGY through a real LLMPauseRegistry holding ``entry``."""
+    from cio.core.auto_resume import LLMPauseRegistry
+
+    registry = LLMPauseRegistry(_DictStore())
+    if entry is not None:
+        await registry.put(entry)
+    router = _pause_router("apply", pause_registry=registry)
+    with patch.object(
+        router.http_client,
+        "put",
+        new_callable=AsyncMock,
+        return_value=_ok_put_response(),
+    ) as put:
+        await router.route(_pause_context("iceberg_detector"), _pause_decision())
+    return put, registry
+
+
+@pytest.mark.asyncio
+async def test_a_re_pause_sends_the_escalated_expiry_in_the_first_put_435():
+    """petrosa-cio#435: realtime-strategies throttles a second PUT (429), so never rely on it."""
+    import time as _time
+
+    import cio.core.auto_resume as auto_resume
+
+    now = _time.time()
+    resumed = PauseEntry(
+        "iceberg_detector",
+        "realtime-strategies",
+        "resumed",
+        now - 4000,
+        now - 4000,
+        3600,
+        flap_count=1,
+        resumed_at=now - 300,
+    )
+    put, registry = await _route_with_registry(resumed)
+
+    put.assert_awaited_once()
+    entry = await registry.get("iceberg_detector")
+    assert entry.flap_count == 2
+    assert entry.min_pause_seconds == auto_resume.MIN_PAUSE_SECONDS * 4
+    sent = put.await_args.kwargs["json"]["expires_at"]
+    expected = (
+        now + auto_resume.MIN_PAUSE_SECONDS * 4 + auto_resume.UPSTREAM_BACKSTOP_SECONDS
+    )
+    assert expected - 1 <= sent <= expected + 5
+
+
+@pytest.mark.asyncio
+async def test_a_policy_pause_on_an_escalated_pause_sends_the_restarted_expiry_435():
+    import time as _time
+
+    import cio.core.auto_resume as auto_resume
+
+    now = _time.time()
+    paused = PauseEntry(
+        "iceberg_detector",
+        "realtime-strategies",
+        "paused",
+        now - 6000,
+        now - 6000,
+        7200,
+        flap_count=2,
+        expires_at=now + 1200,  # 20 minutes left of the escalated pause
+    )
+    put, registry = await _route_with_registry(paused)
+
+    put.assert_awaited_once()
+    sent = put.await_args.kwargs["json"]["expires_at"]
+    expected = now + 7200 + auto_resume.UPSTREAM_BACKSTOP_SECONDS  # restarted, not cut
+    assert expected - 1 <= sent <= expected + 5
+    entry = await registry.get("iceberg_detector")
+    assert abs(entry.expires_at + auto_resume.UPSTREAM_BACKSTOP_SECONDS - sent) <= 5
+
+
+@pytest.mark.asyncio
+async def test_without_a_usable_plan_the_first_pause_length_is_sent_435():
+    import time as _time
+
+    import cio.core.auto_resume as auto_resume
+
+    first = auto_resume.MIN_PAUSE_SECONDS + auto_resume.UPSTREAM_BACKSTOP_SECONDS
+    now = _time.time()
+    router = _pause_router("apply", pause_registry=None)
+    got = await router._planned_upstream_expiry(
+        "s", "realtime-strategies", restart=True
+    )
+    assert abs(got - (now + first)) <= 2
+
+    broken = AsyncMock()
+    broken.plan_pause.side_effect = RuntimeError("store down")
+    router = _pause_router("apply", pause_registry=broken)
+    got = await router._planned_upstream_expiry(
+        "s", "realtime-strategies", restart=True
+    )
+    assert abs(got - (now + first)) <= 2
+
+    gave_up = AsyncMock()
+    gave_up.plan_pause.return_value = PauseEntry(
+        "s", "realtime-strategies", "gave_up", now, now, 7200, expires_at=now - 10
+    )
+    router = _pause_router("apply", pause_registry=gave_up)
+    got = await router._planned_upstream_expiry(
+        "s", "realtime-strategies", restart=True
+    )
+    assert abs(got - (now + first)) <= 2

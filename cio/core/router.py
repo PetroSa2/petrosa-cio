@@ -850,11 +850,15 @@ class OutputRouter:
                         "reason": "CIO_PAUSE: "
                         + (decision.justification or "automated pause"),
                         "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
-                        # The first-pause length plus the backstop; _align_realtime_pause_expiry
-                        # moves it to the registry's (escalated or kept) expiry once the pause is
-                        # recorded (#422).
-                        "expires_at": datetime.now(UTC).timestamp()
-                        + _first_upstream_pause_seconds(),
+                        # The expiry the registry will record for this pause, plus the backstop
+                        # (#435): realtime-strategies throttles a second lifecycle PUT, so the
+                        # first one must already carry an escalated or restarted expiry.
+                        # _align_realtime_pause_expiry stays the fallback (#422).
+                        "expires_at": await self._planned_upstream_expiry(
+                            strategy_id,
+                            target_service.value,
+                            restart=not is_llm_unavailable,
+                        ),
                     }
                     url = f"{base_url}/api/v1/strategies/{strategy_id}/state"
                 elif use_application_config:
@@ -1424,6 +1428,38 @@ class OutputRouter:
         if body.get("success"):
             return False, None
         return True, body.get("error")
+
+    async def _planned_upstream_expiry(
+        self, strategy_id: str, service: str, *, restart: bool
+    ) -> float:
+        """The upstream expiry for a realtime pause about to be sent (petrosa-cio#435).
+
+        The registry's planned expiry plus the backstop; the first-pause length when there is no
+        registry, it can't be read, or the plan is not a pause still in force.
+        """
+        now = datetime.now(UTC).timestamp()
+        fallback = now + _first_upstream_pause_seconds()
+        plan_pause = getattr(self.pause_registry, "plan_pause", None)
+        if plan_pause is None:
+            return fallback
+        try:
+            planned = await plan_pause(strategy_id, service, restart=restart)
+        except Exception as exc:
+            logger.warning(
+                "PAUSE_EXPIRY_PLAN_FAILED strategy_id=%s exc_type=%s",
+                strategy_id,
+                type(exc).__name__,
+            )
+            return fallback
+        expires_at = getattr(planned, "expires_at", None)
+        if (
+            getattr(planned, "status", None) != "paused"
+            or not isinstance(expires_at, int | float)
+            or isinstance(expires_at, bool)
+            or expires_at <= now
+        ):
+            return fallback
+        return expires_at + _upstream_backstop_seconds()
 
     @staticmethod
     def _log_pause_expiry_sent(

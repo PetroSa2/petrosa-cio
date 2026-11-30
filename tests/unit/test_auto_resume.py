@@ -1695,3 +1695,49 @@ def test_the_router_removes_with_the_policy_pause_reason_433():
     assert (
         auto_resume_module.POLICY_PAUSE_REASON == "non_llm_pause action=pause_strategy"
     )
+
+
+@pytest.mark.asyncio
+async def test_plan_pause_matches_record_pause_and_writes_nothing_435():
+    """petrosa-cio#435: the planned entry is the recorded one; planning has no side effect."""
+    for status, restart in (("resumed", False), ("paused", True), ("paused", False)):
+        clock = FakeClock()
+        cache = FakeCache()
+        registry = LLMPauseRegistry(cache, clock=clock)
+        await registry.record_pause("s", "realtime-strategies")
+        entry = await registry.get("s")
+        entry.status = status
+        entry.flap_count = 1
+        entry.resumed_at = clock.now if status == "resumed" else None
+        entry.attempts = 2
+        await registry.put(entry)
+        clock.now += 300
+        before = dict(cache.hashes)
+
+        planned = await registry.plan_pause("s", "realtime-strategies", restart=restart)
+        assert cache.hashes == before  # nothing written
+        recorded = await registry.record_pause(
+            "s", "realtime-strategies", restart=restart
+        )
+
+        assert planned.status == recorded.status
+        assert planned.expires_at == recorded.expires_at
+        assert planned.min_pause_seconds == recorded.min_pause_seconds
+        assert planned.flap_count == recorded.flap_count
+
+
+@pytest.mark.asyncio
+async def test_plan_pause_plans_a_first_pause_when_the_store_fails_435():
+    class Broken(FakeCache):
+        async def hget(self, key, field):
+            raise RuntimeError("down")
+
+        async def get(self, key):
+            raise RuntimeError("down")
+
+    clock = FakeClock()
+    registry = LLMPauseRegistry(Broken(), clock=clock)
+    planned = await registry.plan_pause("s", "realtime-strategies")
+    # an unreadable store plans a first pause: the same expiry the router sent before #435
+    assert planned is not None and planned.flap_count == 0
+    assert planned.expires_at == clock.now + auto_resume_module.MIN_PAUSE_SECONDS
