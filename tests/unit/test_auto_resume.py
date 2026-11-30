@@ -1921,7 +1921,9 @@ async def test_ta_bot_operator_keeping_it_off_aborts_the_resume_437():
         ],
     )
     await loop._resume_one(entry)
-    assert await registry.get("doji") is None  # foreign_change: left to the operator
+    saved = await registry.get("doji")  # left to the operator, with a critical alert
+    assert saved.status == "gave_up" and saved.gave_up_reason == "foreign_change"
+    loop.nats_client.publish.assert_awaited()
 
 
 @pytest.mark.asyncio

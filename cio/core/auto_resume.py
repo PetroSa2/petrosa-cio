@@ -970,6 +970,22 @@ class AutoResumeLoop:
                         f"changed_by={changed_by} changed_at={changed.timestamp()}"
                     )
                     self._metric("aborted_foreign_change")
+                    new_config = item.get("new_config")
+                    left_off = (
+                        entry.service == "ta-bot"
+                        and isinstance(new_config, dict)
+                        and isinstance(new_config.get("enabled_strategies"), list)
+                        and entry.strategy_id not in new_config["enabled_strategies"]
+                    )
+                    if left_off:
+                        # Review of #438: someone else left it disabled; CIO stops, loudly, so a
+                        # strategy never stays off without a "re-enable manually" alert.
+                        await self._give_up(
+                            entry,
+                            "foreign_change",
+                            detail=f"{changed_by} left it disabled",
+                        )
+                        return
                     await self.registry.remove(entry.strategy_id, "foreign_change")
                     return
             if entry.service == "ta-bot" and not ta_bot_proven:
