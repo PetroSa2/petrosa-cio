@@ -43,13 +43,22 @@ CIRCUIT_BREAKER_FAILURE_THRESHOLD = 5
 CIRCUIT_BREAKER_COOLDOWN_SECONDS = 60
 
 
+# petrosa-cio#439: the LLM gateway reads the caller's remaining budget from this header and
+# refuses or expires a queued request it cannot start in time, instead of spending a scarce
+# provider slot on an answer CIO has stopped waiting for.
+GATEWAY_DEADLINE_HEADER = "x-petrosa-deadline-ms"
+
+
 async def _acompletion_with_timeout(
     litellm_module: Any, *, call_timeout: float | None = None, **kwargs: Any
 ) -> Any:
     timeout = LLM_CALL_TIMEOUT_SECONDS if call_timeout is None else call_timeout
+    headers = dict(kwargs.pop("extra_headers", None) or {})
+    headers[GATEWAY_DEADLINE_HEADER] = str(max(1, int(timeout * 1000)))
     return await asyncio.wait_for(
         litellm_module.acompletion(
             **kwargs,
+            extra_headers=headers,
             timeout=timeout,
         ),
         timeout=timeout,
