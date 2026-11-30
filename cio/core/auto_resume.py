@@ -365,7 +365,8 @@ class LLMPauseRegistry:
         """The entry ``record_pause`` would store now, without writing it (petrosa-cio#435).
 
         realtime-strategies throttles a second lifecycle PUT, so the router sends this expiry in the
-        first one instead of correcting it afterwards. None when the registry can't be read.
+        first one instead of correcting it afterwards. An unreadable store reads as no entry (as in
+        ``record_pause``), so the plan is a first pause; None only on an unexpected error.
         """
         try:
             current = await self.get(strategy_id)

@@ -1816,3 +1816,42 @@ async def test_without_a_usable_plan_the_first_pause_length_is_sent_435():
         "s", "realtime-strategies", restart=True
     )
     assert abs(got - (now + first)) <= 2
+
+
+@pytest.mark.asyncio
+async def test_an_llm_unavailable_pause_keeps_the_expiry_in_force_435():
+    """Review of #436: an LLM-unavailable re-touch plans restart=False, so the expiry is kept."""
+    import time as _time
+
+    import cio.core.auto_resume as auto_resume
+    from cio.core.auto_resume import LLMPauseRegistry
+
+    now = _time.time()
+    registry = LLMPauseRegistry(_DictStore())
+    await registry.put(
+        PauseEntry(
+            "iceberg_detector",
+            "realtime-strategies",
+            "paused",
+            now - 6000,
+            now - 6000,
+            7200,
+            flap_count=2,
+            expires_at=now + 1200,
+        )
+    )
+    router = _pause_router("apply", pause_registry=registry)
+    decision = _pause_decision()
+    decision.rejection_source = RejectionSource.LLM_UNAVAILABLE
+    with patch.object(
+        router.http_client,
+        "put",
+        new_callable=AsyncMock,
+        return_value=_ok_put_response(),
+    ) as put:
+        await router.route(_pause_context("iceberg_detector"), decision)
+
+    put.assert_awaited_once()
+    sent = put.await_args.kwargs["json"]["expires_at"]
+    expected = now + 1200 + auto_resume.UPSTREAM_BACKSTOP_SECONDS  # kept, not restarted
+    assert abs(sent - expected) <= 2
