@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import json
 import logging
@@ -284,6 +285,104 @@ class LLMPauseRegistry:
         except Exception as exc:
             self._log_error("touch_unavailable", strategy_id, exc)
 
+    def _next_pause_entry(
+        self,
+        entry: PauseEntry | None,
+        strategy_id: str,
+        service: str,
+        now: float,
+        *,
+        reason: str,
+        guarded_evidence: dict[str, Any] | None,
+        restart: bool,
+    ) -> PauseEntry:
+        """The entry ``record_pause`` stores for an applied pause (``entry`` is modified in place).
+
+        ``plan_pause`` runs the same code on a copy, so the expiry sent upstream before the pause
+        is applied is the one registered after it (petrosa-cio#435).
+        """
+        fresh = entry is None or (
+            entry.status == "resumed"
+            and entry.resumed_at is not None
+            and now - entry.resumed_at >= REPAUSE_WINDOW_SECONDS
+        )
+        if fresh:
+            entry = PauseEntry(
+                strategy_id=strategy_id,
+                service=service,
+                status="paused",
+                paused_at=now,
+                last_unavailable_at=now,
+                min_pause_seconds=MIN_PAUSE_SECONDS,
+                expires_at=now + MIN_PAUSE_SECONDS,
+                next_recheck_at=now + MIN_PAUSE_SECONDS,
+                pause_reason=reason,
+                guarded_evidence=dict(guarded_evidence or {}),
+            )
+        elif entry.status == "resumed":
+            entry.flap_count += 1
+            entry.status = "paused"
+            entry.paused_at = now
+            entry.last_unavailable_at = now
+            entry.service = service
+            entry.min_pause_seconds = min(
+                MIN_PAUSE_SECONDS * 2**entry.flap_count, MAX_PAUSE_SECONDS
+            )
+            entry.attempts = 0
+            entry.next_attempt_at = 0.0
+            entry.resumed_at = None
+            entry.expires_at = now + entry.min_pause_seconds
+            entry.next_recheck_at = entry.expires_at
+            entry.pause_reason = reason
+            entry.guarded_evidence = dict(guarded_evidence or {})
+        elif entry.status == "paused":
+            if restart:
+                entry.paused_at = now
+                entry.expires_at = max(
+                    entry.expires_at or 0.0, now + entry.min_pause_seconds
+                )
+                entry.next_recheck_at = entry.expires_at
+                entry.attempts = 0
+                entry.next_attempt_at = 0.0
+            entry.last_unavailable_at = now
+            entry.service = service
+            entry.pause_reason = reason or entry.pause_reason
+            if guarded_evidence:
+                entry.guarded_evidence = dict(guarded_evidence)
+            if entry.expires_at is None:
+                entry.expires_at = now + entry.min_pause_seconds
+            if entry.next_recheck_at is None:
+                entry.next_recheck_at = entry.expires_at
+        elif entry.status == "gave_up":
+            entry.last_unavailable_at = now
+        entry.expires_at = entry.expires_at or now + entry.min_pause_seconds
+        entry.next_recheck_at = entry.next_recheck_at or entry.expires_at
+        return entry
+
+    async def plan_pause(
+        self, strategy_id: str, service: str, *, restart: bool = False
+    ) -> PauseEntry | None:
+        """The entry ``record_pause`` would store now, without writing it (petrosa-cio#435).
+
+        realtime-strategies throttles a second lifecycle PUT, so the router sends this expiry in the
+        first one instead of correcting it afterwards. An unreadable store reads as no entry (as in
+        ``record_pause``), so the plan is a first pause; None only on an unexpected error.
+        """
+        try:
+            current = await self.get(strategy_id)
+            return self._next_pause_entry(
+                copy.deepcopy(current),
+                strategy_id,
+                service,
+                self.clock(),
+                reason="",
+                guarded_evidence=None,
+                restart=restart,
+            )
+        except Exception as exc:
+            self._log_error("plan_pause", strategy_id, exc)
+            return None
+
     async def record_pause(
         self,
         strategy_id: str,
@@ -300,63 +399,15 @@ class LLMPauseRegistry:
         """
         try:
             now = self.clock()
-            entry = await self.get(strategy_id)
-            fresh = entry is None or (
-                entry.status == "resumed"
-                and entry.resumed_at is not None
-                and now - entry.resumed_at >= REPAUSE_WINDOW_SECONDS
+            entry = self._next_pause_entry(
+                await self.get(strategy_id),
+                strategy_id,
+                service,
+                now,
+                reason=reason,
+                guarded_evidence=guarded_evidence,
+                restart=restart,
             )
-            if fresh:
-                entry = PauseEntry(
-                    strategy_id=strategy_id,
-                    service=service,
-                    status="paused",
-                    paused_at=now,
-                    last_unavailable_at=now,
-                    min_pause_seconds=MIN_PAUSE_SECONDS,
-                    expires_at=now + MIN_PAUSE_SECONDS,
-                    next_recheck_at=now + MIN_PAUSE_SECONDS,
-                    pause_reason=reason,
-                    guarded_evidence=dict(guarded_evidence or {}),
-                )
-            elif entry.status == "resumed":
-                entry.flap_count += 1
-                entry.status = "paused"
-                entry.paused_at = now
-                entry.last_unavailable_at = now
-                entry.service = service
-                entry.min_pause_seconds = min(
-                    MIN_PAUSE_SECONDS * 2**entry.flap_count, MAX_PAUSE_SECONDS
-                )
-                entry.attempts = 0
-                entry.next_attempt_at = 0.0
-                entry.resumed_at = None
-                entry.expires_at = now + entry.min_pause_seconds
-                entry.next_recheck_at = entry.expires_at
-                entry.pause_reason = reason
-                entry.guarded_evidence = dict(guarded_evidence or {})
-            elif entry.status == "paused":
-                if restart:
-                    entry.paused_at = now
-                    entry.expires_at = max(
-                        entry.expires_at or 0.0, now + entry.min_pause_seconds
-                    )
-                    entry.next_recheck_at = entry.expires_at
-                    entry.attempts = 0
-                    entry.next_attempt_at = 0.0
-                entry.last_unavailable_at = now
-                entry.service = service
-                entry.pause_reason = reason or entry.pause_reason
-                if guarded_evidence:
-                    entry.guarded_evidence = dict(guarded_evidence)
-                if entry.expires_at is None:
-                    entry.expires_at = now + entry.min_pause_seconds
-                if entry.next_recheck_at is None:
-                    entry.next_recheck_at = entry.expires_at
-            elif entry.status == "gave_up":
-                entry.last_unavailable_at = now
-            entry.expires_at = entry.expires_at or now + entry.min_pause_seconds
-            entry.next_recheck_at = entry.next_recheck_at or entry.expires_at
             if not await self.put(entry):
                 return None
             logger.info(
