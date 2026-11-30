@@ -1741,3 +1741,26 @@ async def test_plan_pause_plans_a_first_pause_when_the_store_fails_435():
     # an unreadable store plans a first pause: the same expiry the router sent before #435
     assert planned is not None and planned.flap_count == 0
     assert planned.expires_at == clock.now + auto_resume_module.MIN_PAUSE_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_plan_pause_returns_none_on_an_unexpected_error_435(monkeypatch):
+    registry = LLMPauseRegistry(FakeCache(), clock=FakeClock())
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(registry, "_next_pause_entry", broken)
+    assert await registry.plan_pause("s", "realtime-strategies") is None
+
+
+@pytest.mark.asyncio
+async def test_a_re_touched_pause_takes_new_guarded_evidence_435():
+    registry = LLMPauseRegistry(FakeCache(), clock=FakeClock())
+    await registry.record_pause("s", "realtime-strategies")
+    entry = await registry.record_pause(
+        "s",
+        "realtime-strategies",
+        guarded_evidence={"ingest": {"verdict": "unhealthy"}},
+    )
+    assert entry.guarded_evidence == {"ingest": {"verdict": "unhealthy"}}
