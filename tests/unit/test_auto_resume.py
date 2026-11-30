@@ -73,6 +73,20 @@ def response(status_code: int, body: dict):
     return result
 
 
+def app_audit_item(strategy_id: str, changed_by: str, changed_at, *, removed=True):
+    """A ta-bot application-audit record that removes (or restores) one strategy (#437)."""
+    on, off = (
+        {"enabled_strategies": [strategy_id, "other"]},
+        {"enabled_strategies": ["other"]},
+    )
+    return {
+        "changed_by": changed_by,
+        "changed_at": changed_at,
+        "old_config": on if removed else off,
+        "new_config": off if removed else on,
+    }
+
+
 def raw_response(content: str = "{}", error: str | None = None):
     return RawLLMResponse(
         prompt_id="test",
@@ -492,10 +506,11 @@ async def test_expired_ta_pause_restores_runtime_allowlist():
                 {
                     "success": True,
                     "data": [
-                        {
-                            "changed_by": "petrosa-cio:hammer_reversal_pattern",
-                            "changed_at": datetime.fromtimestamp(0, UTC).isoformat(),
-                        }
+                        app_audit_item(
+                            "hammer_reversal_pattern",
+                            "petrosa-cio:hammer_reversal_pattern",
+                            datetime.fromtimestamp(0, UTC).isoformat(),
+                        )
                     ],
                 },
             ),
@@ -669,10 +684,11 @@ async def test_resume_happy_path_and_foreign_change_guard():
             {
                 "success": True,
                 "data": [
-                    {
-                        "changed_by": "petrosa-cio:doji",
-                        "changed_at": datetime.fromtimestamp(1000, UTC).isoformat(),
-                    }
+                    app_audit_item(
+                        "doji",
+                        "petrosa-cio:doji",
+                        datetime.fromtimestamp(1000, UTC).isoformat(),
+                    )
                 ],
             },
         )
@@ -708,10 +724,17 @@ async def test_resume_happy_path_and_foreign_change_guard():
         {
             "success": True,
             "data": [
-                {
-                    "changed_by": "operator",
-                    "changed_at": datetime.fromtimestamp(clock.now, UTC).isoformat(),
-                }
+                app_audit_item(
+                    "doji",
+                    "operator",
+                    datetime.fromtimestamp(clock.now, UTC).isoformat(),
+                    removed=False,
+                ),
+                app_audit_item(
+                    "doji",
+                    "petrosa-cio:doji",
+                    datetime.fromtimestamp(entry.paused_at, UTC).isoformat(),
+                ),
             ],
         },
     )
@@ -806,10 +829,11 @@ async def test_resume_precheck_and_request_failures_backoff_and_alert():
         {
             "success": True,
             "data": [
-                {
-                    "changed_by": "petrosa-cio:doji",
-                    "changed_at": datetime.fromtimestamp(0, UTC).isoformat(),
-                }
+                app_audit_item(
+                    "doji",
+                    "petrosa-cio:doji",
+                    datetime.fromtimestamp(0, UTC).isoformat(),
+                )
             ],
         },
     )
@@ -862,10 +886,11 @@ async def test_resume_429_defers_without_attempt_and_body_failure_counts():
         {
             "success": True,
             "data": [
-                {
-                    "changed_by": "petrosa-cio:doji",
-                    "changed_at": datetime.fromtimestamp(0, UTC).isoformat(),
-                }
+                app_audit_item(
+                    "doji",
+                    "petrosa-cio:doji",
+                    datetime.fromtimestamp(0, UTC).isoformat(),
+                )
             ],
         },
     )
@@ -941,7 +966,8 @@ async def test_resume_precheck_rejects_malformed_audit_data(caplog):
     await loop.tick()
     assert (await registry.get("doji")).attempts == 1
     assert "service=ta-bot" in caplog.text
-    assert "ta-bot audit data item missing field: changed_at" in caplog.text
+    # petrosa-cio#437: a record without configs is no evidence of CIO's removal
+    assert "ta-bot application audit has no CIO removal of doji" in caplog.text
 
     cache.values.pop("cio:auto_resume:lock:doji", None)
     entry = await registry.get("doji")
@@ -1093,10 +1119,12 @@ async def test_tick_attempt_limit_probe_failure_lock_and_max_resumes():
             {
                 "success": True,
                 "data": [
-                    {
-                        "changed_by": "petrosa-cio:owner",
-                        "changed_at": datetime.fromtimestamp(0, UTC).isoformat(),
-                    }
+                    app_audit_item(
+                        f"s{index}",
+                        f"petrosa-cio:s{index}",
+                        datetime.fromtimestamp(0, UTC).isoformat(),
+                    )
+                    for index in range(4)
                 ],
             },
         )
@@ -1139,11 +1167,16 @@ async def test_resume_audit_edges_and_foreign_change():
             200,
             {
                 "success": True,
-                "data": [
-                    {
-                        "changed_by": "operator",
-                        "changed_at": "1970-01-01T00:01:00+00:00",
-                    }
+                "data": [  # an operator re-enabled it after CIO's pause
+                    app_audit_item(
+                        "foreign",
+                        "operator",
+                        "1970-01-01T00:01:00+00:00",
+                        removed=False,
+                    ),
+                    app_audit_item(
+                        "foreign", "petrosa-cio:foreign", "1970-01-01T00:00:00+00:00"
+                    ),
                 ],
             },
         )
@@ -1159,10 +1192,11 @@ async def test_resume_audit_edges_and_foreign_change():
             {
                 "success": True,
                 "data": [
-                    {
-                        "changed_by": "petrosa-cio:owner",
-                        "changed_at": datetime.fromtimestamp(1, UTC).isoformat(),
-                    }
+                    app_audit_item(
+                        "window",
+                        "petrosa-cio:window",
+                        datetime.fromtimestamp(1, UTC).isoformat(),
+                    )
                 ]
                 * 20,
             },
@@ -1764,3 +1798,182 @@ async def test_a_re_touched_pause_takes_new_guarded_evidence_435():
         guarded_evidence={"ingest": {"verdict": "unhealthy"}},
     )
     assert entry.guarded_evidence == {"ingest": {"verdict": "unhealthy"}}
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_resume_reads_the_application_audit_437():
+    """petrosa-cio#437: the pause is an application-config change, so prove it there.
+
+    Production shape: other strategies' pauses and unrelated settings changes are in the same
+    trail; ta-bot stamps CIO's removal before CIO records the pause (clock skew).
+    """
+    clock = FakeClock()
+    cache = FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    await registry.record_pause("band_fade_reversal", "ta-bot")
+    paused_at = (await registry.get("band_fade_reversal")).paused_at
+    clock.now += 1801
+    at = lambda ts: datetime.fromtimestamp(ts, UTC).isoformat()  # noqa: E731
+    audit = {
+        "success": True,
+        "data": [
+            {  # an unrelated setting an operator changed an hour before the pause
+                "changed_by": "operator",
+                "changed_at": at(paused_at - 3600),
+                "old_config": {"enabled_strategies": ["other"], "min_confidence": 0.7},
+                "new_config": {"enabled_strategies": ["other"], "min_confidence": 0.75},
+            },
+            app_audit_item("other", "petrosa-cio:other", at(paused_at + 100)),
+            app_audit_item(
+                "band_fade_reversal",
+                "petrosa-cio:band_fade_reversal",
+                at(paused_at - 60),
+            ),
+        ],
+    }
+    http = MagicMock()
+    http.get = AsyncMock(
+        side_effect=lambda url, **kwargs: response(
+            200,
+            audit
+            if url.endswith("/config/application/audit")
+            else {"success": True, "data": {"enabled_strategies": ["other"]}},
+        )
+    )
+    http.request = AsyncMock(return_value=response(200, {"success": True}))
+    loop = AutoResumeLoop(
+        registry,
+        healthy_tracker(clock),
+        MagicMock(),
+        http,
+        {"ta-bot": "http://ta-bot"},
+        cache,
+        AsyncMock(),
+        clock=clock,
+    )
+
+    await loop.tick()
+
+    urls = [call.args[0] for call in http.get.await_args_list]
+    assert "http://ta-bot/api/v1/config/application/audit" in urls
+    assert not any("/strategies/band_fade_reversal/audit" in url for url in urls)
+    entry = await registry.get("band_fade_reversal")
+    assert entry is not None and entry.status == "resumed"
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_resume_without_cio_removal_stays_unverifiable_437(caplog):
+    clock = FakeClock()
+    cache = FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    entry = PauseEntry("doji", "ta-bot", "paused", 1000, 1000, 0)
+    await registry.put(entry)
+    http = MagicMock()
+    http.get = AsyncMock(
+        return_value=response(
+            200,
+            {  # only an old removal, long before this pause
+                "success": True,
+                "data": [
+                    app_audit_item(
+                        "doji",
+                        "petrosa-cio:doji",
+                        datetime.fromtimestamp(100, UTC).isoformat(),
+                    )
+                ],
+            },
+        )
+    )
+    loop = build_loop(clock, cache, registry, http=http)
+    await loop._resume_one(entry)
+    assert (await registry.get("doji")).attempts == 1
+    assert "ta-bot application audit has no CIO removal of doji" in caplog.text
+
+
+def _tabot_loop(clock, cache, registry, data):
+    http = MagicMock()
+    http.get = AsyncMock(return_value=response(200, {"success": True, "data": data}))
+    return build_loop(clock, cache, registry, http=http)
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_operator_keeping_it_off_aborts_the_resume_437():
+    """Review of #438: a foreign post that leaves the strategy disabled is a foreign change."""
+    clock, cache = FakeClock(), FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    entry = PauseEntry("doji", "ta-bot", "paused", 1000, 1000, 0)
+    await registry.put(entry)
+    off = {"enabled_strategies": ["other"], "min_confidence": 0.7}
+    loop = _tabot_loop(
+        clock,
+        cache,
+        registry,
+        [
+            {
+                "changed_by": "operator",
+                "changed_at": datetime.fromtimestamp(1500, UTC).isoformat(),
+                "old_config": off,
+                "new_config": {**off, "min_confidence": 0.8},
+            },
+            app_audit_item(
+                "doji", "petrosa-cio:doji", datetime.fromtimestamp(999, UTC).isoformat()
+            ),
+        ],
+    )
+    await loop._resume_one(entry)
+    saved = await registry.get("doji")  # left to the operator, with a critical alert
+    assert saved.status == "gave_up" and saved.gave_up_reason == "foreign_change"
+    loop.nats_client.publish.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_foreign_change_inside_the_skew_window_aborts_437():
+    """Review of #438: the clock-skew allowance applies to foreign changes too."""
+    clock, cache = FakeClock(), FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    entry = PauseEntry("doji", "ta-bot", "paused", 1000, 1000, 0)
+    await registry.put(entry)
+    loop = _tabot_loop(
+        clock,
+        cache,
+        registry,
+        [
+            app_audit_item(  # stamped 30 s before CIO's paused_at by a slow clock
+                "doji",
+                "operator",
+                datetime.fromtimestamp(970, UTC).isoformat(),
+                removed=False,
+            ),
+            app_audit_item(
+                "doji", "petrosa-cio:doji", datetime.fromtimestamp(960, UTC).isoformat()
+            ),
+        ],
+    )
+    await loop._resume_one(entry)
+    assert await registry.get("doji") is None
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_flip_without_changed_at_is_unverifiable_437(caplog):
+    """Review of #438: a membership record missing changed_at is malformed evidence."""
+    clock, cache = FakeClock(), FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    entry = PauseEntry("doji", "ta-bot", "paused", 1000, 1000, 0)
+    await registry.put(entry)
+    item = app_audit_item("doji", "petrosa-cio:doji", None)
+    item.pop("changed_at")
+    loop = _tabot_loop(clock, cache, registry, [item])
+    await loop._resume_one(entry)
+    assert (await registry.get("doji")).attempts == 1
+    assert "ta-bot audit data item missing field: changed_at" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_reads_a_deeper_audit_window_437():
+    clock, cache = FakeClock(), FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    entry = PauseEntry("doji", "ta-bot", "paused", 1000, 1000, 0)
+    await registry.put(entry)
+    loop = _tabot_loop(clock, cache, registry, [])
+    await loop._resume_one(entry)
+    assert loop.http_client.get.await_args.kwargs["params"] == {"limit": 100}
