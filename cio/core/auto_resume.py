@@ -57,6 +57,8 @@ RATE_LIMIT_MIN_SECONDS, RATE_LIMIT_MAX_SECONDS, RATE_LIMIT_DEFAULT_SECONDS = (
 GAVE_UP_RETENTION_SECONDS = 86400
 MAX_RESUMES_PER_TICK = 3
 AUDIT_LIMIT = 20
+# petrosa-cio#437: ta-bot stamps its audit before CIO records the pause (after the PUT returns).
+TA_BOT_AUDIT_SKEW_SECONDS = 120
 HEALTH_WINDOW_SECONDS = 600
 HEALTH_MIN_SAMPLES = 10
 HEALTH_TAIL_OK = 3
@@ -789,16 +791,67 @@ class AutoResumeLoop:
             await self._resume_one(current)
             resumed += 1
 
+    @staticmethod
+    def _ta_bot_membership_changes(
+        entry: PauseEntry, items: list[Any]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """The application-audit records that changed this strategy's enablement (#437).
+
+        Other strategies' and settings' changes are not evidence either way. The flag says whether
+        CIO's own removal around the pause is among them; without it the pause is not proven CIO's.
+        """
+
+        def enabled(config: Any) -> bool | None:
+            if not isinstance(config, dict):
+                return None
+            listed = config.get("enabled_strategies")
+            return entry.strategy_id in listed if isinstance(listed, list) else None
+
+        changes: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("ta-bot audit data item is not an object")
+            before, after = (
+                enabled(item.get("old_config")),
+                enabled(item.get("new_config")),
+            )
+            if after is not None and before != after:
+                changes.append(item)
+        owner = f"petrosa-cio:{entry.strategy_id}"
+        proven = False
+        for item in changes:
+            changed_at = item.get("changed_at")
+            if not isinstance(changed_at, str):
+                continue
+            changed = datetime.fromisoformat(changed_at)
+            if changed.tzinfo is None:
+                changed = changed.replace(tzinfo=UTC)
+            if (
+                item.get("changed_by") == owner
+                and enabled(item.get("new_config")) is False
+                and changed.timestamp() >= entry.paused_at - TA_BOT_AUDIT_SKEW_SECONDS
+            ):
+                proven = True
+        return changes, proven
+
     async def _resume_one(self, entry: PauseEntry) -> None:
         base_url = self.service_urls.get(entry.service)
         if not base_url:
             await self._give_up(entry, "unroutable")
             return
 
+        ta_bot_proven = False
         try:
             if entry.service == "realtime-strategies":
                 response = await self.http_client.get(
                     f"{base_url}/api/v1/strategies/{entry.strategy_id}/state"
+                )
+            elif entry.service == "ta-bot":
+                # petrosa-cio#437: CIO pauses a TA-bot strategy through the application config
+                # (enabled_strategies), so its evidence is in the application audit trail.
+                response = await self.http_client.get(
+                    f"{base_url}/api/v1/config/application/audit",
+                    params={"limit": AUDIT_LIMIT},
                 )
             else:
                 response = await self.http_client.get(
@@ -876,6 +929,8 @@ class AutoResumeLoop:
                         f"{entry.service} audit response field data is empty"
                     )
                 items = body["data"]
+                if entry.service == "ta-bot":
+                    items, ta_bot_proven = self._ta_bot_membership_changes(entry, items)
             parsed: list[tuple[dict[str, Any], float]] = []
             for item in items:
                 if not isinstance(item, dict):
@@ -906,6 +961,11 @@ class AutoResumeLoop:
                     self._metric("aborted_foreign_change")
                     await self.registry.remove(entry.strategy_id, "foreign_change")
                     return
+            if entry.service == "ta-bot" and not ta_bot_proven:
+                raise ValueError(
+                    "ta-bot application audit has no CIO removal of "
+                    f"{entry.strategy_id} at the pause"
+                )
             if (
                 entry.service != "realtime-strategies"
                 and len(items) == AUDIT_LIMIT
