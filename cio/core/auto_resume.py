@@ -59,6 +59,8 @@ MAX_RESUMES_PER_TICK = 3
 AUDIT_LIMIT = 20
 # petrosa-cio#437: ta-bot stamps its audit before CIO records the pause (after the PUT returns).
 TA_BOT_AUDIT_SKEW_SECONDS = 120
+# The application trail holds every strategy's changes, so read deeper than one strategy's.
+TA_BOT_AUDIT_LIMIT = 100
 HEALTH_WINDOW_SECONDS = 600
 HEALTH_MIN_SAMPLES = 10
 HEALTH_TAIL_OK = 3
@@ -815,7 +817,14 @@ class AutoResumeLoop:
                 enabled(item.get("old_config")),
                 enabled(item.get("new_config")),
             )
-            if after is not None and before != after:
+            changed_by = item.get("changed_by")
+            foreign_keeps_off = (
+                after is False
+                and isinstance(changed_by, str)
+                and not changed_by.startswith("petrosa-cio:")
+            )
+            if after is not None and (before != after or foreign_keeps_off):
+                # Someone else posting a config that keeps it off owns that decision too.
                 changes.append(item)
         owner = f"petrosa-cio:{entry.strategy_id}"
         proven = False
@@ -851,7 +860,7 @@ class AutoResumeLoop:
                 # (enabled_strategies), so its evidence is in the application audit trail.
                 response = await self.http_client.get(
                     f"{base_url}/api/v1/config/application/audit",
-                    params={"limit": AUDIT_LIMIT},
+                    params={"limit": TA_BOT_AUDIT_LIMIT},
                 )
             else:
                 response = await self.http_client.get(
@@ -951,8 +960,10 @@ class AutoResumeLoop:
                         f"{entry.service} audit data item missing field: changed_by"
                     )
                 parsed.append((item, changed.timestamp()))
-                if changed.timestamp() > entry.paused_at and not changed_by.startswith(
-                    "petrosa-cio:"
+                skew = TA_BOT_AUDIT_SKEW_SECONDS if entry.service == "ta-bot" else 0
+                if (
+                    changed.timestamp() > entry.paused_at - skew
+                    and not changed_by.startswith("petrosa-cio:")
                 ):
                     logger.warning(
                         f"AUTO_RESUME_ABORTED_FOREIGN_CHANGE strategy_id={entry.strategy_id} "

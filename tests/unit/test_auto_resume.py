@@ -1817,9 +1817,9 @@ async def test_ta_bot_resume_reads_the_application_audit_437():
     audit = {
         "success": True,
         "data": [
-            {  # an unrelated setting changed by an operator after the pause
+            {  # an unrelated setting an operator changed an hour before the pause
                 "changed_by": "operator",
-                "changed_at": at(paused_at + 300),
+                "changed_at": at(paused_at - 3600),
                 "old_config": {"enabled_strategies": ["other"], "min_confidence": 0.7},
                 "new_config": {"enabled_strategies": ["other"], "min_confidence": 0.75},
             },
@@ -1888,3 +1888,90 @@ async def test_ta_bot_resume_without_cio_removal_stays_unverifiable_437(caplog):
     await loop._resume_one(entry)
     assert (await registry.get("doji")).attempts == 1
     assert "ta-bot application audit has no CIO removal of doji" in caplog.text
+
+
+def _tabot_loop(clock, cache, registry, data):
+    http = MagicMock()
+    http.get = AsyncMock(return_value=response(200, {"success": True, "data": data}))
+    return build_loop(clock, cache, registry, http=http)
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_operator_keeping_it_off_aborts_the_resume_437():
+    """Review of #438: a foreign post that leaves the strategy disabled is a foreign change."""
+    clock, cache = FakeClock(), FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    entry = PauseEntry("doji", "ta-bot", "paused", 1000, 1000, 0)
+    await registry.put(entry)
+    off = {"enabled_strategies": ["other"], "min_confidence": 0.7}
+    loop = _tabot_loop(
+        clock,
+        cache,
+        registry,
+        [
+            {
+                "changed_by": "operator",
+                "changed_at": datetime.fromtimestamp(1500, UTC).isoformat(),
+                "old_config": off,
+                "new_config": {**off, "min_confidence": 0.8},
+            },
+            app_audit_item(
+                "doji", "petrosa-cio:doji", datetime.fromtimestamp(999, UTC).isoformat()
+            ),
+        ],
+    )
+    await loop._resume_one(entry)
+    assert await registry.get("doji") is None  # foreign_change: left to the operator
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_foreign_change_inside_the_skew_window_aborts_437():
+    """Review of #438: the clock-skew allowance applies to foreign changes too."""
+    clock, cache = FakeClock(), FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    entry = PauseEntry("doji", "ta-bot", "paused", 1000, 1000, 0)
+    await registry.put(entry)
+    loop = _tabot_loop(
+        clock,
+        cache,
+        registry,
+        [
+            app_audit_item(  # stamped 30 s before CIO's paused_at by a slow clock
+                "doji",
+                "operator",
+                datetime.fromtimestamp(970, UTC).isoformat(),
+                removed=False,
+            ),
+            app_audit_item(
+                "doji", "petrosa-cio:doji", datetime.fromtimestamp(960, UTC).isoformat()
+            ),
+        ],
+    )
+    await loop._resume_one(entry)
+    assert await registry.get("doji") is None
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_flip_without_changed_at_is_unverifiable_437(caplog):
+    """Review of #438: a membership record missing changed_at is malformed evidence."""
+    clock, cache = FakeClock(), FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    entry = PauseEntry("doji", "ta-bot", "paused", 1000, 1000, 0)
+    await registry.put(entry)
+    item = app_audit_item("doji", "petrosa-cio:doji", None)
+    item.pop("changed_at")
+    loop = _tabot_loop(clock, cache, registry, [item])
+    await loop._resume_one(entry)
+    assert (await registry.get("doji")).attempts == 1
+    assert "ta-bot audit data item missing field: changed_at" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ta_bot_reads_a_deeper_audit_window_437():
+    clock, cache = FakeClock(), FakeCache()
+    registry = LLMPauseRegistry(cache, clock=clock)
+    entry = PauseEntry("doji", "ta-bot", "paused", 1000, 1000, 0)
+    await registry.put(entry)
+    loop = _tabot_loop(clock, cache, registry, [])
+    await loop._resume_one(entry)
+    assert loop.http_client.get.await_args.kwargs["params"] == {"limit": 100}
