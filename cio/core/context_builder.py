@@ -1322,17 +1322,18 @@ class ContextBuilder:
                 )
                 continue
             age_s = max(0.0, (now - observed_at).total_seconds())
-            if (
-                isinstance(observed_raw, str)
-                and age_s > max_age_s
-            ):
+            if isinstance(observed_raw, str) and age_s > max_age_s:
                 verdict = "unknown"
                 reason = f"stale evaluator verdict (age_s={age_s:.0f}, max_age_s={max_age_s:.0f})"
             else:
                 reason = entry.get("reason") or ""
             override = entry.get("override")
             if override in {"healthy", "unhealthy", "unknown"}:
-                reason = f"overridden to {override}: {reason}" if reason else f"overridden to {override}"
+                reason = (
+                    f"overridden to {override}: {reason}"
+                    if reason
+                    else f"overridden to {override}"
+                )
                 verdict = override
             informational = (
                 subsystem not in PAUSE_GUARD_SUBSYSTEMS
