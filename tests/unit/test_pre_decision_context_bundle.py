@@ -916,3 +916,26 @@ def test_collect_evaluator_verdicts_labels_non_pause_guard_as_informational(
 
     assert result["market-data"].verdict == "unhealthy"
     assert result["market-data"].reason.startswith("informational:")
+
+
+@pytest.mark.parametrize("configured_age", ["not-a-number", "0", "-1"])
+def test_collect_evaluator_verdicts_uses_default_for_invalid_max_age(
+    fake_evaluator_subscriber, monkeypatch, configured_age
+):
+    monkeypatch.setenv("CIO_EVALUATOR_VERDICT_MAX_AGE_S", configured_age)
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "ingest",
+                "verdict": "healthy",
+                "observed_at": "not-a-timestamp",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["ingest"].verdict == "healthy"
