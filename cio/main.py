@@ -525,7 +525,9 @@ async def main():
     # subscriber reference, not None. Subscription itself begins below
     # via `await evaluator_subscriber.start()` once the NATS connection
     # is live.
-    evaluator_subscriber = EvaluatorSubscriber(nats_client=nc)
+    evaluator_subscriber = EvaluatorSubscriber(
+        nats_client=nc, environment=deployment_tier
+    )
     app.state.evaluator_subscriber = evaluator_subscriber
     router.evaluator_subscriber = evaluator_subscriber
     # petrosa-cio#415: the context builder is built before the subscriber, so wire it here too. Without this
@@ -611,6 +613,7 @@ async def main():
         nats_client=nc,
         portfolio_tracker=orchestrator.portfolio_tracker,
         position_review_loop=position_review_loop,
+        environment=deployment_tier,
     )
     app.state.execution_events_consumer = execution_events_consumer
 
@@ -630,7 +633,9 @@ async def main():
     # Epic 2: Initialize and Start Heartbeat System (Responder + Publisher)
     heartbeat_subject = os.getenv("NATS_TOPIC_HEARTBEAT", "cio.heartbeat")
 
-    responder = HeartbeatResponder(nats_client=nc, redis_client=redis_client)
+    responder = HeartbeatResponder(
+        nats_client=nc, redis_client=redis_client, environment=deployment_tier
+    )
     await responder.start(subject=heartbeat_subject)
 
     publisher = HeartbeatPublisher(nats_client=nc, interval_seconds=10.0)
@@ -643,7 +648,7 @@ async def main():
     logger.info("Evaluator subscriber listening on evaluator.>")
 
     # petrosa_k8s#810 (AC4.1b): subscribe to alerts.> and forward to Telegram.
-    alerts_consumer = AlertsConsumer(nats_client=nc)
+    alerts_consumer = AlertsConsumer(nats_client=nc, environment=deployment_tier)
     app.state.alerts_consumer = alerts_consumer
     await alerts_consumer.start()
     logger.info("Alerts consumer listening on alerts.>")
@@ -653,7 +658,7 @@ async def main():
     # evaluator.cio.verdict, closing Outcome 5's 8/8 evaluator coverage
     # gate. Started after the upstream subscriber so the loop has fresh
     # state by the time it ticks.
-    health_evaluator = CIOHealthEvaluator(nats_client=nc)
+    health_evaluator = CIOHealthEvaluator(nats_client=nc, environment=deployment_tier)
     app.state.cio_health_evaluator = health_evaluator
     await health_evaluator.start()
     logger.info("CIO health evaluator publishing on evaluator.cio.verdict")

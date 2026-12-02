@@ -137,6 +137,7 @@ class EvaluatorSubscriber:
         nats_client: NATS,
         *,
         on_change: Callable[[str, str, str], Awaitable[None]] | None = None,
+        environment: str = "qa",
     ) -> None:
         """
         Args:
@@ -148,6 +149,7 @@ class EvaluatorSubscriber:
                 to that path.
         """
         self._nc = nats_client
+        self._environment = environment
         self._on_change = on_change
         # subsystem -> (verdict, reason, observed_at, scope)
         # scope is None (global fault) unless the publisher supplied a
@@ -167,7 +169,9 @@ class EvaluatorSubscriber:
         """Subscribe to ``evaluator.>``."""
         self._subscription = await self._nc.subscribe(
             EVALUATOR_SUBJECT_PATTERN,
-            cb=nats_metrics_callback(self._handle_message, environment="qa"),
+            cb=nats_metrics_callback(
+                self._handle_message, environment=self._environment
+            ),
         )
         logger.info(
             "evaluator_subscriber_started",

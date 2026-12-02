@@ -79,15 +79,19 @@ class AlertsConsumer:
         self,
         nats_client: NATS,
         telegram: TelegramChannel | None = None,
+        environment: str = "qa",
     ) -> None:
         self._nc = nats_client
+        self._environment = environment
         self._telegram = telegram if telegram is not None else TelegramChannel()
         self._subscription = None
 
     async def start(self) -> None:
         self._subscription = await self._nc.subscribe(
             ALERTS_SUBJECT_PATTERN,
-            cb=nats_metrics_callback(self._handle_message, environment="qa"),
+            cb=nats_metrics_callback(
+                self._handle_message, environment=self._environment
+            ),
         )
         if not self._telegram.is_configured:
             logger.warning(

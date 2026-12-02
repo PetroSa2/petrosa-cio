@@ -91,8 +91,10 @@ class ExecutionEventsConsumer:
         nats_client: NATS,
         portfolio_tracker: PortfolioTracker | None = None,
         position_review_loop: PositionReviewLoop | None = None,
+        environment: str = "qa",
     ) -> None:
         self._nc = nats_client
+        self._environment = environment
         self._portfolio_tracker = (
             portfolio_tracker
             if portfolio_tracker is not None
@@ -104,7 +106,9 @@ class ExecutionEventsConsumer:
     async def start(self) -> None:
         self._subscription = await self._nc.subscribe(
             EXECUTION_EVENTS_SUBJECT_PATTERN,
-            cb=nats_metrics_callback(self._handle_message, environment="qa"),
+            cb=nats_metrics_callback(
+                self._handle_message, environment=self._environment
+            ),
         )
         logger.info(
             "execution_events_consumer_started subject=%s position_review_loop=%s",

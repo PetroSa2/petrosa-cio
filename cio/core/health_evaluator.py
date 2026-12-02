@@ -177,6 +177,7 @@ class CIOHealthEvaluator:
         self,
         nats_client: NATS,
         *,
+        environment: str = "qa",
         window: timedelta = timedelta(seconds=60),
         emit_interval: timedelta = timedelta(seconds=15),
         stable_ticks_required: int = 2,
@@ -187,6 +188,7 @@ class CIOHealthEvaluator:
         on_emit: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         self._nc = nats_client
+        self._environment = environment
         self._window = window
         self._emit_interval = emit_interval
         self._stable_ticks_required = max(1, stable_ticks_required)
@@ -222,13 +224,15 @@ class CIOHealthEvaluator:
     async def start(self) -> None:
         self._decision_sub = await self._nc.subscribe(
             DECISION_AUDIT_PATTERN,
-            cb=nats_metrics_callback(self._on_decision, environment="qa"),
+            cb=nats_metrics_callback(self._on_decision, environment=self._environment),
         )
         self._intent_sub = await self._nc.subscribe(
-            INTENT_PATTERN, cb=nats_metrics_callback(self._on_intent, environment="qa")
+            INTENT_PATTERN,
+            cb=nats_metrics_callback(self._on_intent, environment=self._environment),
         )
         self._signal_sub = await self._nc.subscribe(
-            SIGNAL_PATTERN, cb=nats_metrics_callback(self._on_signal, environment="qa")
+            SIGNAL_PATTERN,
+            cb=nats_metrics_callback(self._on_signal, environment=self._environment),
         )
         self._emit_task = asyncio.create_task(self._emit_loop())
         logger.info(
