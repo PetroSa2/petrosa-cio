@@ -849,3 +849,70 @@ def test_collect_evaluator_verdicts_no_symbol_kwarg_stays_conservative(
     result = builder._collect_evaluator_verdicts()
 
     assert "execution" in result
+
+
+def test_collect_evaluator_verdicts_applies_override(fake_evaluator_subscriber):
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "ingest",
+                "verdict": "unhealthy",
+                "override": "healthy",
+                "observed_at": "2099-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["ingest"].verdict == "healthy"
+
+
+def test_collect_evaluator_verdicts_marks_stale_as_unknown(
+    fake_evaluator_subscriber, monkeypatch
+):
+    monkeypatch.setenv("CIO_EVALUATOR_VERDICT_MAX_AGE_S", "60")
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "ingest",
+                "verdict": "unhealthy",
+                "reason": "old failure",
+                "observed_at": "2020-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["ingest"].verdict == "unknown"
+    assert "stale evaluator verdict" in result["ingest"].reason
+
+
+def test_collect_evaluator_verdicts_labels_non_pause_guard_as_informational(
+    fake_evaluator_subscriber,
+):
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "market-data",
+                "verdict": "unhealthy",
+                "reason": "degraded",
+                "observed_at": "2099-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["market-data"].verdict == "unhealthy"
+    assert result["market-data"].reason.startswith("informational:")
