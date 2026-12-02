@@ -51,6 +51,7 @@ from cio.core.alerting.fr66_alerts import (
     evaluator_unhealthy_subject,
     publish_fr66_alert,
 )
+from cio.core.metrics import nats_metrics_callback
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +167,7 @@ class EvaluatorSubscriber:
         """Subscribe to ``evaluator.>``."""
         self._subscription = await self._nc.subscribe(
             EVALUATOR_SUBJECT_PATTERN,
-            cb=self._handle_message,
+            cb=nats_metrics_callback(self._handle_message, environment="qa"),
         )
         logger.info(
             "evaluator_subscriber_started",

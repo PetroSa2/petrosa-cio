@@ -2,7 +2,6 @@ import json
 import logging
 import os
 import uuid
-from time import perf_counter
 from typing import Protocol
 
 from nats.aio.client import Client as NATS
@@ -12,7 +11,7 @@ from cio.core import stage_timing
 from cio.core.arbiter import SignalArbiter
 from cio.core.context_builder import ContextBuilder
 from cio.core.drawdown import is_closing_intent
-from cio.core.metrics import NATS_CONSUMER_LATENCY_SECONDS, NATS_MESSAGE_SIZE_BYTES
+from cio.core.metrics import nats_metrics_callback
 from cio.core.router import OutputRouter
 from cio.models import DecisionResult, TriggerContext, TriggerType
 
@@ -55,7 +54,12 @@ class NATSListener:
 
     async def start(self, subject: str = "trade.intent.*"):
         """Starts the NATS subscription."""
-        self.subscription = await self.nc.subscribe(subject, cb=self._handle_message)
+        self.subscription = await self.nc.subscribe(
+            subject,
+            cb=nats_metrics_callback(
+                self._handle_message, environment=deployment_environment()
+            ),
+        )
         logger.info(f"NATS Listener started on subject: {subject}")
 
     async def stop(self):
@@ -69,18 +73,7 @@ class NATSListener:
         Core message handler.
         Extracts correlation_id and triggers the reasoning loop.
         """
-        started = perf_counter()
-        subject_family = "qa" if (msg.subject or "").startswith("qa.") else "production"
-        labels = {
-            "environment": deployment_environment(),
-            "service": "petrosa-cio",
-            "nats_subject_family": subject_family,
-        }
-        NATS_MESSAGE_SIZE_BYTES.record(len(msg.data), labels)
-        try:
-            await self._process_message(msg)
-        finally:
-            NATS_CONSUMER_LATENCY_SECONDS.record(perf_counter() - started, labels)
+        await self._process_message(msg)
 
     async def _process_message(self, msg: Msg):
         # 1. Extract Correlation ID from headers or generate new one.

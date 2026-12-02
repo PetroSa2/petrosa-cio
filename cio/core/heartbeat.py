@@ -8,6 +8,8 @@ from typing import Any
 from nats.aio.client import Client as NATS
 from nats.aio.msg import Msg
 
+from cio.core.metrics import nats_metrics_callback
+
 logger = logging.getLogger(__name__)
 REDIS_HEALTHCHECK_TIMEOUT_SECONDS = float(
     os.getenv("REDIS_HEALTHCHECK_TIMEOUT_SECONDS", "0.2")
@@ -27,7 +29,9 @@ class HeartbeatResponder:
 
     async def start(self, subject: str = "cio.heartbeat"):
         """Starts the heartbeat responder."""
-        self.subscription = await self.nc.subscribe(subject, cb=self._handle_ping)
+        self.subscription = await self.nc.subscribe(
+            subject, cb=nats_metrics_callback(self._handle_ping, environment="qa")
+        )
         logger.info(f"Heartbeat Responder active on subject: {subject}")
 
     async def stop(self):

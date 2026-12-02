@@ -50,6 +50,27 @@ NATS_CONSUMER_LATENCY_SECONDS = meter.create_histogram(
 )
 
 
+def nats_metrics_callback(callback, *, environment):
+    async def wrapped(msg):
+        from time import perf_counter
+
+        labels = {
+            "environment": environment,
+            "service": "petrosa-cio",
+            "nats_subject_family": "qa"
+            if (msg.subject or "").startswith("qa.")
+            else "production",
+        }
+        NATS_MESSAGE_SIZE_BYTES.record(len(msg.data), labels)
+        started = perf_counter()
+        try:
+            return await callback(msg)
+        finally:
+            NATS_CONSUMER_LATENCY_SECONDS.record(perf_counter() - started, labels)
+
+    return wrapped
+
+
 class SummaryLog:
     """Bounded, process-local aggregation for the five-minute SUMMARY record."""
 

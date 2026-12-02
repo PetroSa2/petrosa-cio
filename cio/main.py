@@ -44,7 +44,7 @@ from cio.core.keep_kill_job import (
 )
 from cio.core.keep_kill_job import KeepKillJob, make_pause
 from cio.core.lifecycle import StrategyLifecycleStore
-from cio.core.listener import NATSListener
+from cio.core.listener import NATSListener, deployment_environment
 from cio.core.log_redaction import install_log_redaction, redact_url
 from cio.core.loop_watchdog import LoopWatchdog
 from cio.core.orchestrator import Orchestrator
@@ -257,6 +257,8 @@ def _validate_qa_shadow_configuration(intent_subject: str) -> None:
 
 
 async def main():
+    deployment_tier = deployment_environment()
+    app.state.deployment_tier = deployment_tier
     # 0. Enforce prompt-context contract before any service wiring (P1.4-AC3).
     _enforce_prompt_context_contract()
 

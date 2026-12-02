@@ -47,6 +47,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
+from cio.core.metrics import nats_metrics_callback
+
 try:
     from datetime import UTC
 except ImportError:  # pragma: no cover — py310 compatibility
@@ -219,10 +221,15 @@ class CIOHealthEvaluator:
 
     async def start(self) -> None:
         self._decision_sub = await self._nc.subscribe(
-            DECISION_AUDIT_PATTERN, cb=self._on_decision
+            DECISION_AUDIT_PATTERN,
+            cb=nats_metrics_callback(self._on_decision, environment="qa"),
         )
-        self._intent_sub = await self._nc.subscribe(INTENT_PATTERN, cb=self._on_intent)
-        self._signal_sub = await self._nc.subscribe(SIGNAL_PATTERN, cb=self._on_signal)
+        self._intent_sub = await self._nc.subscribe(
+            INTENT_PATTERN, cb=nats_metrics_callback(self._on_intent, environment="qa")
+        )
+        self._signal_sub = await self._nc.subscribe(
+            SIGNAL_PATTERN, cb=nats_metrics_callback(self._on_signal, environment="qa")
+        )
         self._emit_task = asyncio.create_task(self._emit_loop())
         logger.info(
             "cio_health_evaluator_started",

@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 
 from prometheus_client import Counter
 
+from cio.core.metrics import nats_metrics_callback
 from cio.core.portfolio_tracker import PortfolioTracker
 from cio.core.portfolio_tracker import portfolio_tracker as _default_portfolio_tracker
 
@@ -103,7 +104,7 @@ class ExecutionEventsConsumer:
     async def start(self) -> None:
         self._subscription = await self._nc.subscribe(
             EXECUTION_EVENTS_SUBJECT_PATTERN,
-            cb=self._handle_message,
+            cb=nats_metrics_callback(self._handle_message, environment="qa"),
         )
         logger.info(
             "execution_events_consumer_started subject=%s position_review_loop=%s",
