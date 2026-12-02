@@ -14,9 +14,10 @@ async def test_nats_metrics_use_bounded_labels_and_payload_size():
     msg.headers = None
     listener._process_message = AsyncMock()
 
-    with patch("cio.core.listener.NATS_MESSAGE_SIZE_BYTES") as size, patch(
-        "cio.core.listener.NATS_CONSUMER_LATENCY_SECONDS"
-    ) as latency:
+    with (
+        patch("cio.core.listener.NATS_MESSAGE_SIZE_BYTES") as size,
+        patch("cio.core.listener.NATS_CONSUMER_LATENCY_SECONDS") as latency,
+    ):
         await listener._handle_message(msg)
 
     labels = {
