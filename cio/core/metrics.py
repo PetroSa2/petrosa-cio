@@ -34,6 +34,17 @@ PETROSA_CIO_LLM_LATENCY_SECONDS = meter.create_histogram(
     unit="s",
 )
 
+NATS_MESSAGE_SIZE_BYTES = meter.create_histogram(
+    "cio_nats_message_size_bytes",
+    description="NATS message payload size at the CIO listener boundary",
+    unit="By",
+)
+NATS_CONSUMER_LATENCY_SECONDS = meter.create_histogram(
+    "cio_nats_consumer_latency_seconds",
+    description="CIO NATS consumer processing latency",
+    unit="s",
+)
+
 
 class SummaryLog:
     """Bounded, process-local aggregation for the five-minute SUMMARY record."""

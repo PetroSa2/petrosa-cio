@@ -1,6 +1,7 @@
 import json
 import logging
 import uuid
+from time import perf_counter
 from typing import Protocol
 
 from nats.aio.client import Client as NATS
@@ -10,6 +11,7 @@ from cio.core import stage_timing
 from cio.core.arbiter import SignalArbiter
 from cio.core.context_builder import ContextBuilder
 from cio.core.drawdown import is_closing_intent
+from cio.core.metrics import NATS_CONSUMER_LATENCY_SECONDS, NATS_MESSAGE_SIZE_BYTES
 from cio.core.router import OutputRouter
 from cio.models import DecisionResult, TriggerContext, TriggerType
 
@@ -59,6 +61,20 @@ class NATSListener:
         Core message handler.
         Extracts correlation_id and triggers the reasoning loop.
         """
+        started = perf_counter()
+        subject_family = msg.subject.split(".", 2)[0] if msg.subject else "unknown"
+        labels = {
+            "environment": "unknown",
+            "service": "petrosa-cio",
+            "nats_subject_family": subject_family,
+        }
+        NATS_MESSAGE_SIZE_BYTES.record(len(msg.data), labels)
+        try:
+            await self._process_message(msg)
+        finally:
+            NATS_CONSUMER_LATENCY_SECONDS.record(perf_counter() - started, labels)
+
+    async def _process_message(self, msg: Msg):
         # 1. Extract Correlation ID from headers or generate new one.
         correlation_id = msg.headers.get("correlation_id") if msg.headers else None
         if not correlation_id:
