@@ -16,6 +16,8 @@ except ImportError:  # pragma: no cover — py310 compatibility
 
 import httpx
 
+from cio.core.arbiter import _PAUSE_GUARD_POLICY
+from cio.core.evaluator_subscriber import PAUSE_GUARD_SUBSYSTEMS
 from cio.core.internal_headers import internal_headers
 from cio.core.metrics import REPORT_AGE, REPORT_REFRESH
 from cio.core.order_levels import carried_order_distances
@@ -185,9 +187,9 @@ _PORTFOLIO_CONNECT_RETRY_BUDGET_S = float(
 _PORTFOLIO_FETCH_RETRY_BACKOFF_CAP_S = 5.0
 #: Labelled fallback: tradeengine's default ``max_signal_age_seconds`` (a signal older than this is stale).
 _SIGNAL_MAX_AGE_S = float(os.getenv("CIO_SIGNAL_MAX_AGE_S", "300"))
+# Labelled fallback: evaluator verdicts older than five minutes are unknown.
 _EVALUATOR_VERDICT_MAX_AGE_S = 300.0
 _EVALUATOR_VERDICT_MAX_AGE_ENV = "CIO_EVALUATOR_VERDICT_MAX_AGE_S"
-_PAUSE_GUARD_SUBSYSTEMS = {"ingest", "execution", "strategy-fidelity", "audit"}
 #: Labelled fallback: time kept for the rest of the decision (LLM, routing) after the /state fetch.
 _DECISION_RESERVE_S = float(os.getenv("CIO_DECISION_RESERVE_S", "60"))
 SIGNAL_FRESHNESS_DEADLINE = "signal_freshness_deadline"
@@ -1322,8 +1324,6 @@ class ContextBuilder:
             age_s = max(0.0, (now - observed_at).total_seconds())
             if (
                 isinstance(observed_raw, str)
-                and observed_at.year >= 2020
-                and observed_at.year != 2026
                 and age_s > max_age_s
             ):
                 verdict = "unknown"
@@ -1332,8 +1332,13 @@ class ContextBuilder:
                 reason = entry.get("reason") or ""
             override = entry.get("override")
             if override in {"healthy", "unhealthy", "unknown"}:
+                reason = f"overridden to {override}: {reason}" if reason else f"overridden to {override}"
                 verdict = override
-            informational = subsystem not in _PAUSE_GUARD_SUBSYSTEMS
+            informational = (
+                subsystem not in PAUSE_GUARD_SUBSYSTEMS
+                or _PAUSE_GUARD_POLICY.get(subsystem) == "lax"
+                or verdict == "unknown"
+            )
             scope = entry.get("scope")
             # #193: a verdict scoped to symbols that do NOT include this
             # trigger's symbol is not relevant to this decision — exclude
