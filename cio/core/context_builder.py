@@ -1283,7 +1283,11 @@ class ContextBuilder:
             return {}
         out: dict[str, EvaluatorVerdict] = {}
         try:
-            max_age_s = float(os.getenv(_EVALUATOR_VERDICT_MAX_AGE_ENV, str(_EVALUATOR_VERDICT_MAX_AGE_S)))
+            max_age_s = float(
+                os.getenv(
+                    _EVALUATOR_VERDICT_MAX_AGE_ENV, str(_EVALUATOR_VERDICT_MAX_AGE_S)
+                )
+            )
         except ValueError:
             max_age_s = _EVALUATOR_VERDICT_MAX_AGE_S
         if max_age_s <= 0:
