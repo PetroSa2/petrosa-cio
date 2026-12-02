@@ -119,7 +119,12 @@ async def test_heartbeat_responder_start_stop():
     mock_nc.subscribe.return_value = mock_sub
 
     await responder.start("test.subject")
-    mock_nc.subscribe.assert_called_once_with("test.subject", cb=responder._handle_ping)
+    mock_nc.subscribe.assert_called_once()
+    args, kwargs = mock_nc.subscribe.call_args
+    assert args == ("test.subject",)
+    wrapped_callback = kwargs["cb"]
+    assert wrapped_callback is not responder._handle_ping
+    assert wrapped_callback.__name__ == "wrapped"
     assert responder.subscription == mock_sub
 
     await responder.stop()
