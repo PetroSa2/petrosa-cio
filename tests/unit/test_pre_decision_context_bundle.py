@@ -23,7 +23,7 @@ Scope (per [petrosa-cio#131](https://github.com/PetroSa2/petrosa-cio/issues/131)
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -771,7 +771,7 @@ def _scoped_snapshot(scope: dict | None) -> dict:
         "subsystem": "execution",
         "verdict": "unhealthy",
         "reason": "malformed LTCUSDT position stuck in arm_only",
-        "observed_at": "2026-09-16T02:00:00+00:00",
+        "observed_at": "2099-09-16T02:00:00+00:00",
         "override": None,
     }
     if scope is not None:
