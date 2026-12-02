@@ -11,12 +11,12 @@ litellm>=1.0.0
 nats-py>=2.7.0
 
 nats-py>=2.7.0
-opentelemetry-api>=1.22.0
-opentelemetry-exporter-otlp>=1.22.0
-opentelemetry-exporter-otlp-proto-grpc>=1.22.0
+opentelemetry-api>=1.30.0
+opentelemetry-exporter-otlp>=1.30.0
+opentelemetry-exporter-otlp-proto-grpc>=1.30.0
 opentelemetry-instrumentation-fastapi>=0.45b0
 opentelemetry-instrumentation-logging>=0.41b0
-opentelemetry-sdk>=1.22.0
+opentelemetry-sdk>=1.30.0
 
 # Unified OpenTelemetry package for Petrosa services
 petrosa-otel[all]>=1.0.6

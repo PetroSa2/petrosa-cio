@@ -11,6 +11,8 @@ from opentelemetry.metrics import CallbackOptions, Observation
 meter = metrics.get_meter("cio")
 
 logger = logging.getLogger(__name__)
+NATS_SIZE_BUCKETS = (256, 1024, 4096, 16384, 65536, 262144, 1048576)
+NATS_LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5)
 
 DECISION_LABELS = frozenset({"action", "reason", "outcome"})
 LLM_CALL_LABELS = frozenset({"route", "outcome", "provider"})
@@ -38,32 +40,13 @@ NATS_MESSAGE_SIZE_BYTES = meter.create_histogram(
     "petrosa_nats_message_size_bytes",
     description="NATS message payload size at the CIO listener boundary",
     unit="By",
-    explicit_bucket_boundaries_advisory=(
-        256,
-        1024,
-        4096,
-        16384,
-        65536,
-        262144,
-        1048576,
-    ),
+    explicit_bucket_boundaries_advisory=NATS_SIZE_BUCKETS,
 )
 NATS_CONSUMER_LATENCY_SECONDS = meter.create_histogram(
     "petrosa_nats_consumer_latency_seconds",
     description="CIO NATS consumer processing latency",
     unit="s",
-    explicit_bucket_boundaries_advisory=(
-        0.005,
-        0.01,
-        0.025,
-        0.05,
-        0.1,
-        0.25,
-        0.5,
-        1,
-        2.5,
-        5,
-    ),
+    explicit_bucket_boundaries_advisory=NATS_LATENCY_BUCKETS,
 )
 
 

@@ -19,6 +19,13 @@ from cio.models import DecisionResult, TriggerContext, TriggerType
 logger = logging.getLogger(__name__)
 
 
+def deployment_environment() -> str:
+    environment = os.getenv("DEPLOYMENT_TIER")
+    if environment not in {"qa", "production"}:
+        raise RuntimeError("DEPLOYMENT_TIER must be qa or production")
+    return environment
+
+
 class EnforcerProtocol(Protocol):
     """Protocol for the NurseEnforcer."""
 
@@ -65,7 +72,7 @@ class NATSListener:
         started = perf_counter()
         subject_family = "qa" if (msg.subject or "").startswith("qa.") else "production"
         labels = {
-            "environment": os.getenv("ENVIRONMENT", "qa"),
+            "environment": deployment_environment(),
             "service": "petrosa-cio",
             "nats_subject_family": subject_family,
         }
