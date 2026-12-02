@@ -23,7 +23,7 @@ Scope (per [petrosa-cio#131](https://github.com/PetroSa2/petrosa-cio/issues/131)
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -210,14 +210,14 @@ def fake_evaluator_subscriber():
                 "subsystem": "ingest",
                 "verdict": "healthy",
                 "reason": "ok",
-                "observed_at": datetime(2026, 1, 1, 12, 0, 0).isoformat(),
+                "observed_at": datetime.now(UTC).isoformat(),
                 "override": None,
             },
             {
                 "subsystem": "strategies",
                 "verdict": "unknown",
                 "reason": "",
-                "observed_at": datetime(2026, 1, 1, 12, 0, 5).isoformat(),
+                "observed_at": datetime.now(UTC).isoformat(),
                 "override": None,
             },
         ],
@@ -730,7 +730,7 @@ async def test_collect_evaluator_verdicts_filters_cio_self_health(
                 "subsystem": "ingest",
                 "verdict": "healthy",
                 "reason": "ok",
-                "observed_at": "2026-06-18T13:22:00",
+                "observed_at": datetime.now(UTC).isoformat(),
                 "override": None,
             },
             {
@@ -771,7 +771,7 @@ def _scoped_snapshot(scope: dict | None) -> dict:
         "subsystem": "execution",
         "verdict": "unhealthy",
         "reason": "malformed LTCUSDT position stuck in arm_only",
-        "observed_at": "2026-09-16T02:00:00",
+        "observed_at": "2099-09-16T02:00:00+00:00",
         "override": None,
     }
     if scope is not None:
@@ -849,3 +849,159 @@ def test_collect_evaluator_verdicts_no_symbol_kwarg_stays_conservative(
     result = builder._collect_evaluator_verdicts()
 
     assert "execution" in result
+
+
+def test_collect_evaluator_verdicts_applies_override(fake_evaluator_subscriber):
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "ingest",
+                "verdict": "unhealthy",
+                "override": "healthy",
+                "observed_at": "2099-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["ingest"].verdict == "healthy"
+
+
+def test_collect_evaluator_verdicts_marks_stale_as_unknown(
+    fake_evaluator_subscriber, monkeypatch
+):
+    monkeypatch.setenv("CIO_EVALUATOR_VERDICT_MAX_AGE_S", "60")
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "ingest",
+                "verdict": "unhealthy",
+                "reason": "old failure",
+                "observed_at": "2020-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["ingest"].verdict == "unknown"
+    assert "stale evaluator verdict" in result["ingest"].reason
+
+
+def test_collect_evaluator_verdicts_marks_current_year_stale_as_unknown(
+    fake_evaluator_subscriber, monkeypatch
+):
+    monkeypatch.setenv("CIO_EVALUATOR_VERDICT_MAX_AGE_S", "60")
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "ingest",
+                "verdict": "unhealthy",
+                "observed_at": "2026-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["ingest"].verdict == "unknown"
+
+
+def test_collect_evaluator_verdicts_labels_non_pause_guard_as_informational(
+    fake_evaluator_subscriber,
+):
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "market-data",
+                "verdict": "unhealthy",
+                "reason": "degraded",
+                "observed_at": "2099-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["market-data"].verdict == "unhealthy"
+    assert result["market-data"].reason.startswith("informational:")
+
+
+def test_collect_evaluator_verdicts_labels_lax_subsystem_as_informational(
+    fake_evaluator_subscriber,
+):
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "strategy-fidelity",
+                "verdict": "unhealthy",
+                "reason": "degraded",
+                "observed_at": "2099-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["strategy-fidelity"].reason.startswith("informational:")
+
+
+def test_collect_evaluator_verdicts_labels_unknown_as_informational(
+    fake_evaluator_subscriber,
+):
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "ingest",
+                "verdict": "unknown",
+                "reason": "missing update",
+                "observed_at": "2099-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["ingest"].reason.startswith("informational:")
+
+
+@pytest.mark.parametrize("configured_age", ["not-a-number", "0", "-1"])
+def test_collect_evaluator_verdicts_uses_default_for_invalid_max_age(
+    fake_evaluator_subscriber, monkeypatch, configured_age
+):
+    monkeypatch.setenv("CIO_EVALUATOR_VERDICT_MAX_AGE_S", configured_age)
+    fake_evaluator_subscriber.snapshot.return_value = {
+        "verdicts": [
+            {
+                "subsystem": "ingest",
+                "verdict": "healthy",
+                "observed_at": "not-a-timestamp",
+            }
+        ]
+    }
+    builder = _make_builder_with_mocked_http(
+        evaluator_subscriber=fake_evaluator_subscriber
+    )
+
+    result = builder._collect_evaluator_verdicts()
+
+    assert result["ingest"].verdict == "healthy"

@@ -16,6 +16,8 @@ except ImportError:  # pragma: no cover — py310 compatibility
 
 import httpx
 
+from cio.core.arbiter import _PAUSE_GUARD_POLICY
+from cio.core.evaluator_subscriber import PAUSE_GUARD_SUBSYSTEMS
 from cio.core.internal_headers import internal_headers
 from cio.core.metrics import REPORT_AGE, REPORT_REFRESH
 from cio.core.order_levels import carried_order_distances
@@ -185,6 +187,9 @@ _PORTFOLIO_CONNECT_RETRY_BUDGET_S = float(
 _PORTFOLIO_FETCH_RETRY_BACKOFF_CAP_S = 5.0
 #: Labelled fallback: tradeengine's default ``max_signal_age_seconds`` (a signal older than this is stale).
 _SIGNAL_MAX_AGE_S = float(os.getenv("CIO_SIGNAL_MAX_AGE_S", "300"))
+# Labelled fallback: evaluator verdicts older than five minutes are unknown.
+_EVALUATOR_VERDICT_MAX_AGE_S = 300.0
+_EVALUATOR_VERDICT_MAX_AGE_ENV = "CIO_EVALUATOR_VERDICT_MAX_AGE_S"
 #: Labelled fallback: time kept for the rest of the decision (LLM, routing) after the /state fetch.
 _DECISION_RESERVE_S = float(os.getenv("CIO_DECISION_RESERVE_S", "60"))
 SIGNAL_FRESHNESS_DEADLINE = "signal_freshness_deadline"
@@ -1279,6 +1284,17 @@ class ContextBuilder:
                 )
             return {}
         out: dict[str, EvaluatorVerdict] = {}
+        try:
+            max_age_s = float(
+                os.getenv(
+                    _EVALUATOR_VERDICT_MAX_AGE_ENV, str(_EVALUATOR_VERDICT_MAX_AGE_S)
+                )
+            )
+        except ValueError:
+            max_age_s = _EVALUATOR_VERDICT_MAX_AGE_S
+        if max_age_s <= 0:
+            max_age_s = _EVALUATOR_VERDICT_MAX_AGE_S
+        now = datetime.now(UTC)
         for entry in snap.get("verdicts", []) or []:
             subsystem = entry.get("subsystem")
             verdict = entry.get("verdict")
@@ -1289,10 +1305,12 @@ class ContextBuilder:
                 observed_at = (
                     datetime.fromisoformat(observed_raw)
                     if isinstance(observed_raw, str)
-                    else datetime.now(UTC)
+                    else now
                 )
+                if observed_at.tzinfo is None:
+                    observed_at = observed_at.replace(tzinfo=UTC)
             except ValueError:
-                observed_at = datetime.now(UTC)
+                observed_at = now
             # AC3 (cio#169): Exclude CIO's own health from the LLM decision surface.
             # CIOHealthEvaluator emits evaluator.cio.verdict which the EvaluatorSubscriber
             # picks up and feeds back into context. A self-unhealthy verdict causes the LLM
@@ -1303,6 +1321,25 @@ class ContextBuilder:
                     "EVALUATOR_VERDICT_FILTERED: cio self-health excluded from LLM context"
                 )
                 continue
+            age_s = max(0.0, (now - observed_at).total_seconds())
+            if isinstance(observed_raw, str) and age_s > max_age_s:
+                verdict = "unknown"
+                reason = f"stale evaluator verdict (age_s={age_s:.0f}, max_age_s={max_age_s:.0f})"
+            else:
+                reason = entry.get("reason") or ""
+            override = entry.get("override")
+            if override in {"healthy", "unhealthy", "unknown"}:
+                reason = (
+                    f"overridden to {override}: {reason}"
+                    if reason
+                    else f"overridden to {override}"
+                )
+                verdict = override
+            informational = (
+                subsystem not in PAUSE_GUARD_SUBSYSTEMS
+                or _PAUSE_GUARD_POLICY.get(subsystem) == "lax"
+                or verdict == "unknown"
+            )
             scope = entry.get("scope")
             # #193: a verdict scoped to symbols that do NOT include this
             # trigger's symbol is not relevant to this decision — exclude
@@ -1328,7 +1365,7 @@ class ContextBuilder:
             out[subsystem] = EvaluatorVerdict(
                 subsystem=subsystem,
                 verdict=verdict,
-                reason=entry.get("reason") or "",
+                reason=(f"informational: {reason}" if informational else reason),
                 scope=scope if isinstance(scope, dict) else None,
                 observed_at=observed_at,
             )
