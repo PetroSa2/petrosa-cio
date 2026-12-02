@@ -15,15 +15,16 @@ async def test_nats_metrics_use_bounded_labels_and_payload_size():
     listener._process_message = AsyncMock()
 
     with (
+        patch.dict("os.environ", {"ENVIRONMENT": "qa"}),
         patch("cio.core.listener.NATS_MESSAGE_SIZE_BYTES") as size,
         patch("cio.core.listener.NATS_CONSUMER_LATENCY_SECONDS") as latency,
     ):
         await listener._handle_message(msg)
 
     labels = {
-        "environment": "unknown",
+        "environment": "qa",
         "service": "petrosa-cio",
-        "nats_subject_family": "trade",
+        "nats_subject_family": "production",
     }
     size.record.assert_called_once_with(2, labels)
     latency.record.assert_called_once()

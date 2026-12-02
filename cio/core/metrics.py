@@ -35,14 +35,35 @@ PETROSA_CIO_LLM_LATENCY_SECONDS = meter.create_histogram(
 )
 
 NATS_MESSAGE_SIZE_BYTES = meter.create_histogram(
-    "cio_nats_message_size_bytes",
+    "petrosa_nats_message_size_bytes",
     description="NATS message payload size at the CIO listener boundary",
     unit="By",
+    explicit_bucket_boundaries_advisory=(
+        256,
+        1024,
+        4096,
+        16384,
+        65536,
+        262144,
+        1048576,
+    ),
 )
 NATS_CONSUMER_LATENCY_SECONDS = meter.create_histogram(
-    "cio_nats_consumer_latency_seconds",
+    "petrosa_nats_consumer_latency_seconds",
     description="CIO NATS consumer processing latency",
     unit="s",
+    explicit_bucket_boundaries_advisory=(
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+    ),
 )
 
 

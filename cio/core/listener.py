@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import uuid
 from time import perf_counter
 from typing import Protocol
@@ -62,9 +63,9 @@ class NATSListener:
         Extracts correlation_id and triggers the reasoning loop.
         """
         started = perf_counter()
-        subject_family = msg.subject.split(".", 2)[0] if msg.subject else "unknown"
+        subject_family = "qa" if (msg.subject or "").startswith("qa.") else "production"
         labels = {
-            "environment": "unknown",
+            "environment": os.getenv("ENVIRONMENT", "qa"),
             "service": "petrosa-cio",
             "nats_subject_family": subject_family,
         }
