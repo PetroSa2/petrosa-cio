@@ -89,9 +89,9 @@ class ExecutionEventsConsumer:
     def __init__(
         self,
         nats_client: NATS,
+        environment: str,
         portfolio_tracker: PortfolioTracker | None = None,
         position_review_loop: PositionReviewLoop | None = None,
-        environment: str = "qa",
     ) -> None:
         self._nc = nats_client
         self._environment = environment

@@ -177,7 +177,7 @@ class CIOHealthEvaluator:
         self,
         nats_client: NATS,
         *,
-        environment: str = "qa",
+        environment: str,
         window: timedelta = timedelta(seconds=60),
         emit_interval: timedelta = timedelta(seconds=15),
         stable_ticks_required: int = 2,

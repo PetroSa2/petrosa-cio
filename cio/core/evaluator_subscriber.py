@@ -137,7 +137,7 @@ class EvaluatorSubscriber:
         nats_client: NATS,
         *,
         on_change: Callable[[str, str, str], Awaitable[None]] | None = None,
-        environment: str = "qa",
+        environment: str,
     ) -> None:
         """
         Args:

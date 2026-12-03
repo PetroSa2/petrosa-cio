@@ -78,8 +78,8 @@ class AlertsConsumer:
     def __init__(
         self,
         nats_client: NATS,
+        environment: str,
         telegram: TelegramChannel | None = None,
-        environment: str = "qa",
     ) -> None:
         self._nc = nats_client
         self._environment = environment
