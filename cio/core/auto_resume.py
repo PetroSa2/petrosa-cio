@@ -28,7 +28,6 @@ from cio.core.router import OutputRouter
 
 logger = logging.getLogger(__name__)
 
-REGISTRY_KEY = "cio:auto_resume:registry"
 LOCK_KEY_PREFIX = "cio:auto_resume:lock:"
 LOCK_TTL_SECONDS = 120
 FREEZE_KEY_PREFIX = "cio:freeze:"
@@ -443,25 +442,6 @@ class LLMPauseRegistry:
         entry.attempts = 0
         entry.next_attempt_at = 0.0
         return await self.put(entry)
-
-
-async def migrate_redis_registry(cache: AsyncRedisCache, store: Any) -> None:
-    """Copy legacy entries without overwriting newer durable-state entries."""
-    try:
-        values = await cache.hgetall(REGISTRY_KEY)
-        if not isinstance(values, dict):
-            return
-        migrated = 0
-        for strategy_id, raw in values.items():
-            if await store.get(strategy_id) is None:
-                await store.put(strategy_id, raw)
-                migrated += 1
-        await cache.delete(REGISTRY_KEY)
-        logger.info("AUTO_RESUME_REGISTRY_MIGRATED count=%d", migrated)
-    except Exception as exc:
-        logger.error(
-            "AUTO_RESUME_REGISTRY_MIGRATION_FAILED exc_type=%s", type(exc).__name__
-        )
 
 
 def build_resume_request(

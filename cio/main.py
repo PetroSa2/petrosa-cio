@@ -27,7 +27,6 @@ from cio.core.auto_resume import (
     LLMPauseRegistry,
     auto_resume_enabled,
     instrument_llm_health,
-    migrate_redis_registry,
 )
 from cio.core.cache import AsyncRedisCache
 from cio.core.confidence_calibration import ConfidenceCalibrationService
@@ -477,7 +476,6 @@ async def main():
     cache = AsyncRedisCache(redis_client)
     logger.info("Connected to Redis at %s", redact_url(redis_url))
     durable_state = DataManagerStateStore(data_manager_url, "cio_auto_resume")
-    await migrate_redis_registry(cache, durable_state)
     drawdown_lifecycle_store = DrawdownLifecycleStore(durable_state)
 
     # Factory creates LiteLLMClient or MockLLMClient based on LLM_PROVIDER env
