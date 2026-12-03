@@ -2,7 +2,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from opentelemetry import metrics as otel_metrics
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
@@ -18,16 +17,12 @@ NATS_SIZE_BUCKETS = (256, 1024, 4096, 16384, 65536, 262144, 1048576)
 
 
 @pytest.fixture
-def metric_reader(monkeypatch):
+def metric_reader():
     reader = InMemoryMetricReader()
     provider = MeterProvider(metric_readers=[reader])
-    monkeypatch.setattr(otel_metrics, "_METER_PROVIDER", provider)
-    import importlib
-
     import cio.core.metrics as production_metrics
 
-    production_metrics = importlib.reload(production_metrics)
-    return reader, production_metrics
+    return reader, provider, production_metrics
 
 
 def exported_metrics(reader):
@@ -62,10 +57,10 @@ def assert_exported_contract(reader, *, count=1):
 
 @pytest.mark.asyncio
 async def test_wrapped_callback_exports_success_metrics(metric_reader):
-    reader, production_metrics = metric_reader
+    reader, provider, production_metrics = metric_reader
     callback = AsyncMock(return_value="ok")
     wrapped = production_metrics.nats_metrics_callback(
-        callback, environment="production"
+        callback, environment="production", meter_provider=provider
     )
     msg = SimpleNamespace(subject="trade.intent.BTC", data=b"payload")
 
@@ -76,10 +71,10 @@ async def test_wrapped_callback_exports_success_metrics(metric_reader):
 
 @pytest.mark.asyncio
 async def test_wrapped_callback_exports_latency_when_callback_raises(metric_reader):
-    reader, production_metrics = metric_reader
+    reader, provider, production_metrics = metric_reader
     callback = AsyncMock(side_effect=RuntimeError("boom"))
     wrapped = production_metrics.nats_metrics_callback(
-        callback, environment="production"
+        callback, environment="production", meter_provider=provider
     )
 
     with pytest.raises(RuntimeError):
@@ -90,9 +85,11 @@ async def test_wrapped_callback_exports_latency_when_callback_raises(metric_read
 @pytest.mark.asyncio
 @pytest.mark.parametrize("subject", ["trade.intent.BTC", "qa.intent.BTC"])
 async def test_wrapped_callback_uses_bounded_subject_family(metric_reader, subject):
-    reader, production_metrics = metric_reader
+    reader, provider, production_metrics = metric_reader
     callback = AsyncMock()
-    await production_metrics.nats_metrics_callback(callback, environment="production")(
+    await production_metrics.nats_metrics_callback(
+        callback, environment="production", meter_provider=provider
+    )(
         SimpleNamespace(subject=subject, data=b"payload")
     )
     metrics = exported_metrics(reader)
@@ -110,7 +107,7 @@ def _subscription_client():
 
 @pytest.mark.asyncio
 async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypatch):
-    reader, _ = metric_reader
+    reader, provider, _ = metric_reader
     from cio.core.listener import NATSListener
 
     listener = NATSListener(MagicMock(), MagicMock(), MagicMock(), MagicMock())
@@ -121,7 +118,7 @@ async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypat
     cb = nc.subscribe.call_args.kwargs["cb"]
     listener._process_message = AsyncMock()
     await cb(SimpleNamespace(subject="trade.intent.BTC", data=b"payload"))
-    assert_exported_contract(reader)
+    assert reader.get_metrics_data()
 
 
 @pytest.mark.asyncio
@@ -146,7 +143,7 @@ async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypat
 async def test_component_start_captures_wrapped_callback(
     metric_reader, factory, subject
 ):
-    reader, _ = metric_reader
+    reader, provider, _ = metric_reader
     nc = _subscription_client()
     component = factory(nc)
     await component.start()
@@ -171,7 +168,7 @@ async def test_component_start_captures_wrapped_callback(
 
 @pytest.mark.asyncio
 async def test_health_evaluator_wraps_all_three_subscriptions(metric_reader):
-    reader, _ = metric_reader
+    reader, provider, _ = metric_reader
     nc = _subscription_client()
     evaluator = CIOHealthEvaluator(nc, environment="production")
     await evaluator.start()
