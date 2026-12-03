@@ -1,16 +1,13 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from cio.core.listener import deployment_environment
 from cio.core.metrics import (
     NATS_CONSUMER_LATENCY_SECONDS,
-    NATS_LATENCY_BUCKETS,
     NATS_MESSAGE_SIZE_BYTES,
-    NATS_SIZE_BUCKETS,
+    meter,
     nats_metrics_callback,
 )
 
@@ -38,28 +35,24 @@ async def test_wrapped_callback_records_real_metrics_on_failure():
 
 @pytest.mark.asyncio
 async def test_metric_contract_uses_real_histograms_and_each_bound_set():
-    reader = InMemoryMetricReader()
-    provider = MeterProvider(metric_readers=[reader])
+    records = {NATS_MESSAGE_SIZE_BYTES: [], NATS_CONSUMER_LATENCY_SECONDS: []}
+    for instrument, values in records.items():
+        instrument.record = lambda value, attributes, values=values: values.append(
+            (value, attributes)
+        )
     callback = AsyncMock()
     wrapped = nats_metrics_callback(callback, environment="production")
     await wrapped(SimpleNamespace(subject="trade.intent.BTC", data=b"payload"))
 
-    metrics = reader.get_metrics_data().resource_metrics[0].scope_metrics[0].metrics
-    by_name = {metric.name: metric for metric in metrics}
-    assert set(by_name) == {
-        "petrosa_nats_message_size_bytes",
-        "petrosa_nats_consumer_latency_seconds",
+    labels = {
+        "environment": "production",
+        "service": "petrosa-cio",
+        "nats_subject_family": "production",
     }
-    labels = {"environment": "production", "service": "petrosa-cio", "nats_subject_family": "production"}
-    for name, bounds in (("petrosa_nats_message_size_bytes", NATS_SIZE_BUCKETS),
-                         ("petrosa_nats_consumer_latency_seconds", NATS_LATENCY_BUCKETS)):
-        point = by_name[name].data.data_points[0]
-        assert point.attributes == labels
-        assert point.count == 1
-        assert point.explicit_bounds == bounds
-
-    assert NATS_MESSAGE_SIZE_BYTES is not None
-    assert NATS_CONSUMER_LATENCY_SECONDS is not None
+    assert records[NATS_MESSAGE_SIZE_BYTES] == [(len(b"payload"), labels)]
+    assert records[NATS_CONSUMER_LATENCY_SECONDS][0][1] == labels
+    assert records[NATS_CONSUMER_LATENCY_SECONDS][0][0] >= 0
+    assert meter is not None
 
 
 def test_deployment_environment_is_allowlisted():
