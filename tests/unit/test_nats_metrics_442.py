@@ -1,60 +1,185 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from opentelemetry import metrics as otel_metrics
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
+from cio.core.alerts_consumer import AlertsConsumer
+from cio.core.evaluator_subscriber import EvaluatorSubscriber
+from cio.core.execution_events_consumer import ExecutionEventsConsumer
+from cio.core.health_evaluator import CIOHealthEvaluator
+from cio.core.heartbeat import HeartbeatResponder
 from cio.core.listener import deployment_environment
-from cio.core.metrics import (
-    NATS_CONSUMER_LATENCY_SECONDS,
-    NATS_MESSAGE_SIZE_BYTES,
-    meter,
-    nats_metrics_callback,
-)
+NATS_LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5)
+NATS_SIZE_BUCKETS = (256, 1024, 4096, 16384, 65536, 262144, 1048576)
 
 
-@pytest.mark.asyncio
-async def test_wrapped_callback_records_real_metrics_on_success():
-    callback = AsyncMock(return_value="ok")
-    wrapped = nats_metrics_callback(callback, environment="qa")
-    msg = SimpleNamespace(subject="qa.intent.BTC", data=b"payload")
+@pytest.fixture
+def metric_reader(monkeypatch):
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setattr(otel_metrics, "_METER_PROVIDER", provider)
+    import importlib
 
-    assert await wrapped(msg) == "ok"
-    callback.assert_awaited_once_with(msg)
+    import cio.core.metrics as production_metrics
 
-
-@pytest.mark.asyncio
-async def test_wrapped_callback_records_real_metrics_on_failure():
-    callback = AsyncMock(side_effect=RuntimeError("boom"))
-    wrapped = nats_metrics_callback(callback, environment="production")
-    msg = SimpleNamespace(subject="trade.intent.BTC", data=b"payload")
-
-    with pytest.raises(RuntimeError):
-        await wrapped(msg)
-    callback.assert_awaited_once_with(msg)
+    production_metrics = importlib.reload(production_metrics)
+    return reader, production_metrics
 
 
-@pytest.mark.asyncio
-async def test_metric_contract_uses_real_histograms_and_each_bound_set():
-    records = {NATS_MESSAGE_SIZE_BYTES: [], NATS_CONSUMER_LATENCY_SECONDS: []}
-    for instrument, values in records.items():
-        instrument.record = lambda value, attributes, values=values: values.append(
-            (value, attributes)
-        )
-    callback = AsyncMock()
-    wrapped = nats_metrics_callback(callback, environment="production")
-    await wrapped(SimpleNamespace(subject="trade.intent.BTC", data=b"payload"))
+def exported_metrics(reader):
+    return {
+        metric.name: metric
+        for resource in reader.get_metrics_data().resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
 
+
+def assert_exported_contract(reader, *, count=1):
+    by_name = exported_metrics(reader)
+    assert set(by_name) == {
+        "petrosa_nats_message_size_bytes",
+        "petrosa_nats_consumer_latency_seconds",
+    }
     labels = {
         "environment": "production",
         "service": "petrosa-cio",
         "nats_subject_family": "production",
     }
-    assert records[NATS_MESSAGE_SIZE_BYTES] == [(len(b"payload"), labels)]
-    assert records[NATS_CONSUMER_LATENCY_SECONDS][0][1] == labels
-    assert records[NATS_CONSUMER_LATENCY_SECONDS][0][0] >= 0
-    assert meter is not None
+    for name, bounds in (
+        ("petrosa_nats_message_size_bytes", NATS_SIZE_BUCKETS),
+        ("petrosa_nats_consumer_latency_seconds", NATS_LATENCY_BUCKETS),
+    ):
+        point = by_name[name].data.data_points[0]
+        assert point.attributes == labels
+        assert point.count == count
+        assert point.explicit_bounds == bounds
 
 
+@pytest.mark.asyncio
+async def test_wrapped_callback_exports_success_metrics(metric_reader):
+    reader, production_metrics = metric_reader
+    callback = AsyncMock(return_value="ok")
+    wrapped = production_metrics.nats_metrics_callback(
+        callback, environment="production"
+    )
+    msg = SimpleNamespace(subject="trade.intent.BTC", data=b"payload")
+
+    assert await wrapped(msg) == "ok"
+    callback.assert_awaited_once_with(msg)
+    assert_exported_contract(reader)
+
+
+@pytest.mark.asyncio
+async def test_wrapped_callback_exports_latency_when_callback_raises(metric_reader):
+    reader, production_metrics = metric_reader
+    callback = AsyncMock(side_effect=RuntimeError("boom"))
+    wrapped = production_metrics.nats_metrics_callback(
+        callback, environment="production"
+    )
+
+    with pytest.raises(RuntimeError):
+        await wrapped(SimpleNamespace(subject="trade.intent.BTC", data=b"payload"))
+    assert_exported_contract(reader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subject", ["trade.intent.BTC", "qa.intent.BTC"])
+async def test_wrapped_callback_uses_bounded_subject_family(metric_reader, subject):
+    reader, production_metrics = metric_reader
+    callback = AsyncMock()
+    await production_metrics.nats_metrics_callback(callback, environment="production")(
+        SimpleNamespace(subject=subject, data=b"payload")
+    )
+    metrics = exported_metrics(reader)
+    point = metrics["petrosa_nats_message_size_bytes"].data.data_points[0]
+    assert point.attributes["nats_subject_family"] == (
+        "qa" if subject.startswith("qa.") else "production"
+    )
+
+
+def _subscription_client():
+    nc = AsyncMock()
+    nc.subscribe = AsyncMock(return_value=AsyncMock())
+    return nc
+
+
+@pytest.mark.asyncio
+async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypatch):
+    reader, _ = metric_reader
+    from cio.core.listener import NATSListener
+
+    listener = NATSListener(MagicMock(), MagicMock(), MagicMock(), MagicMock())
+    nc = _subscription_client()
+    listener.nc = nc
+    monkeypatch.setenv("DEPLOYMENT_TIER", "production")
+    await listener.start("trade.intent.*")
+    cb = nc.subscribe.call_args.kwargs["cb"]
+    listener._process_message = AsyncMock()
+    await cb(SimpleNamespace(subject="trade.intent.BTC", data=b"payload"))
+    assert_exported_contract(reader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "factory, subject",
+    [
+        (lambda nc: HeartbeatResponder(nc, None, "production"), "cio.heartbeat"),
+        (
+            lambda nc: AlertsConsumer(nc, "production", MagicMock(is_configured=True)),
+            "alerts.cio",
+        ),
+        (
+            lambda nc: EvaluatorSubscriber(nc, environment="production"),
+            "evaluator.cio.verdict",
+        ),
+        (
+            lambda nc: ExecutionEventsConsumer(nc, "production"),
+            "execution.events.strategy",
+        ),
+    ],
+)
+async def test_component_start_captures_wrapped_callback(
+    metric_reader, factory, subject
+):
+    reader, _ = metric_reader
+    nc = _subscription_client()
+    component = factory(nc)
+    await component.start()
+    cb = nc.subscribe.call_args.kwargs["cb"]
+    if isinstance(component, HeartbeatResponder):
+        msg = SimpleNamespace(subject=subject, data=b"{}", reply=None)
+    elif isinstance(component, AlertsConsumer):
+        msg = SimpleNamespace(subject=subject, data=b'{"message":"test"}', reply=None)
+    elif isinstance(component, ExecutionEventsConsumer):
+        msg = SimpleNamespace(
+            subject=subject,
+            data=b'{"event_type":"unknown"}',
+            reply=None,
+        )
+    else:
+        msg = SimpleNamespace(
+            subject=subject, data=b'{"verdict":"healthy"}', reply=None
+        )
+    await cb(msg)
+    assert_exported_contract(reader)
+
+
+@pytest.mark.asyncio
+async def test_health_evaluator_wraps_all_three_subscriptions(metric_reader):
+    reader, _ = metric_reader
+    nc = _subscription_client()
+    evaluator = CIOHealthEvaluator(nc, environment="production")
+    await evaluator.start()
+    assert len(nc.subscribe.call_args_list) == 3
+    for call in nc.subscribe.call_args_list:
+        await call.kwargs["cb"](
+            SimpleNamespace(subject="trade.events", data=b"{}", reply=None)
+        )
+    assert_exported_contract(reader, count=3)
 def test_deployment_environment_is_allowlisted():
     with patch.dict("os.environ", {"DEPLOYMENT_TIER": "production"}):
         assert deployment_environment() == "production"
