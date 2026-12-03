@@ -22,7 +22,6 @@ from cio.core.alerting.fr66_alerts import (
     cio_action_subject,
     publish_fr66_alert,
 )
-from cio.core.cache import AsyncRedisCache
 from cio.core.pause_payload import build_ta_bot_resume_payload
 from cio.core.router import OutputRouter
 
