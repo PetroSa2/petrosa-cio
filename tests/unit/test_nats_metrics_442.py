@@ -12,6 +12,7 @@ from cio.core.execution_events_consumer import ExecutionEventsConsumer
 from cio.core.health_evaluator import CIOHealthEvaluator
 from cio.core.heartbeat import HeartbeatResponder
 from cio.core.listener import deployment_environment
+
 NATS_LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5)
 NATS_SIZE_BUCKETS = (256, 1024, 4096, 16384, 65536, 262144, 1048576)
 
@@ -180,6 +181,8 @@ async def test_health_evaluator_wraps_all_three_subscriptions(metric_reader):
             SimpleNamespace(subject="trade.events", data=b"{}", reply=None)
         )
     assert_exported_contract(reader, count=3)
+
+
 def test_deployment_environment_is_allowlisted():
     with patch.dict("os.environ", {"DEPLOYMENT_TIER": "production"}):
         assert deployment_environment() == "production"
