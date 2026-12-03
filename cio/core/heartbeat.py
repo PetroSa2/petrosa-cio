@@ -22,17 +22,28 @@ class HeartbeatResponder:
     Clients ping 'cio.heartbeat' and receive a status response.
     """
 
-    def __init__(self, nats_client: NATS, redis_client: Any, environment: str):
+    def __init__(
+        self,
+        nats_client: NATS,
+        redis_client: Any,
+        environment: str,
+        meter_provider=None,
+    ):
         self.nc = nats_client
         self.redis = redis_client
         self.environment = environment
+        self.meter_provider = meter_provider
         self.subscription = None
 
     async def start(self, subject: str = "cio.heartbeat"):
         """Starts the heartbeat responder."""
         self.subscription = await self.nc.subscribe(
             subject,
-            cb=nats_metrics_callback(self._handle_ping, environment=self.environment),
+            cb=nats_metrics_callback(
+                self._handle_ping,
+                environment=self.environment,
+                meter_provider=self.meter_provider,
+            ),
         )
         logger.info(f"Heartbeat Responder active on subject: {subject}")
 

@@ -27,7 +27,7 @@ def metric_reader(monkeypatch):
     import cio.core.metrics as production_metrics
 
     production_metrics = importlib.reload(production_metrics)
-    return reader, production_metrics
+    return reader, production_metrics, provider
 
 
 def exported_metrics(reader):
@@ -62,7 +62,7 @@ def assert_exported_contract(reader, *, count=1):
 
 @pytest.mark.asyncio
 async def test_wrapped_callback_exports_success_metrics(metric_reader):
-    reader, production_metrics = metric_reader
+    reader, production_metrics, _ = metric_reader
     callback = AsyncMock(return_value="ok")
     wrapped = production_metrics.nats_metrics_callback(
         callback, environment="production"
@@ -76,7 +76,7 @@ async def test_wrapped_callback_exports_success_metrics(metric_reader):
 
 @pytest.mark.asyncio
 async def test_wrapped_callback_exports_latency_when_callback_raises(metric_reader):
-    reader, production_metrics = metric_reader
+    reader, production_metrics, _ = metric_reader
     callback = AsyncMock(side_effect=RuntimeError("boom"))
     wrapped = production_metrics.nats_metrics_callback(
         callback, environment="production"
@@ -128,17 +128,31 @@ async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypat
 @pytest.mark.parametrize(
     "factory, subject",
     [
-        (lambda nc: HeartbeatResponder(nc, None, "production"), "cio.heartbeat"),
         (
-            lambda nc: AlertsConsumer(nc, "production", MagicMock(is_configured=True)),
+            lambda nc, provider: HeartbeatResponder(
+                nc, None, "production", meter_provider=provider
+            ),
+            "cio.heartbeat",
+        ),
+        (
+            lambda nc, provider: AlertsConsumer(
+                nc,
+                "production",
+                MagicMock(is_configured=True),
+                meter_provider=provider,
+            ),
             "alerts.cio",
         ),
         (
-            lambda nc: EvaluatorSubscriber(nc, environment="production"),
+            lambda nc, provider: EvaluatorSubscriber(
+                nc, environment="production", meter_provider=provider
+            ),
             "evaluator.cio.verdict",
         ),
         (
-            lambda nc: ExecutionEventsConsumer(nc, "production"),
+            lambda nc, provider: ExecutionEventsConsumer(
+                nc, "production", meter_provider=provider
+            ),
             "execution.events.strategy",
         ),
     ],
@@ -146,9 +160,9 @@ async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypat
 async def test_component_start_captures_wrapped_callback(
     metric_reader, factory, subject
 ):
-    reader, _ = metric_reader
+    reader, _, provider = metric_reader
     nc = _subscription_client()
-    component = factory(nc)
+    component = factory(nc, provider)
     await component.start()
     cb = nc.subscribe.call_args.kwargs["cb"]
     if isinstance(component, HeartbeatResponder):

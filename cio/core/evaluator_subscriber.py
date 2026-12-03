@@ -138,6 +138,7 @@ class EvaluatorSubscriber:
         *,
         on_change: Callable[[str, str, str], Awaitable[None]] | None = None,
         environment: str,
+        meter_provider=None,
     ) -> None:
         """
         Args:
@@ -150,6 +151,7 @@ class EvaluatorSubscriber:
         """
         self._nc = nats_client
         self._environment = environment
+        self._meter_provider = meter_provider
         self._on_change = on_change
         # subsystem -> (verdict, reason, observed_at, scope)
         # scope is None (global fault) unless the publisher supplied a
@@ -170,7 +172,9 @@ class EvaluatorSubscriber:
         self._subscription = await self._nc.subscribe(
             EVALUATOR_SUBJECT_PATTERN,
             cb=nats_metrics_callback(
-                self._handle_message, environment=self._environment
+                self._handle_message,
+                environment=self._environment,
+                meter_provider=self._meter_provider,
             ),
         )
         logger.info(
