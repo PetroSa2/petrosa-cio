@@ -521,7 +521,9 @@ async def test_concurrent_builds_keep_qa_shadow_marker_on_failing_call_only():
 
 @pytest.mark.asyncio
 async def test_portfolio_context_unavailable_dominance_yields_specific_unhealthy():
-    evaluator = CIOHealthEvaluator(MagicMock(), missing_context_threshold=0.5)
+    evaluator = CIOHealthEvaluator(
+        MagicMock(), environment="qa", missing_context_threshold=0.5
+    )
     for _ in range(4):
         await evaluator._on_decision(
             MagicMock(
@@ -542,7 +544,9 @@ async def test_portfolio_context_unavailable_dominance_yields_specific_unhealthy
 
 @pytest.mark.asyncio
 async def test_portfolio_context_unavailable_minority_does_not_trip_specific_reason():
-    evaluator = CIOHealthEvaluator(MagicMock(), missing_context_threshold=0.5)
+    evaluator = CIOHealthEvaluator(
+        MagicMock(), environment="qa", missing_context_threshold=0.5
+    )
     await evaluator._on_decision(
         MagicMock(
             data=b'{"action":"block","thought_trace":"PORTFOLIO_CONTEXT_UNAVAILABLE"}'
