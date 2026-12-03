@@ -51,9 +51,7 @@ NATS_CONSUMER_LATENCY_SECONDS = meter.create_histogram(
 
 
 def nats_metrics_callback(callback, *, environment, meter_provider=None):
-    metric_meter = (
-        meter_provider or metrics.get_meter_provider()
-    ).get_meter("cio")
+    metric_meter = (meter_provider or metrics.get_meter_provider()).get_meter("cio")
     message_size = metric_meter.create_histogram(
         "petrosa_nats_message_size_bytes",
         description="NATS message payload size at the CIO listener boundary",

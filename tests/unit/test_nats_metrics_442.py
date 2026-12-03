@@ -89,9 +89,7 @@ async def test_wrapped_callback_uses_bounded_subject_family(metric_reader, subje
     callback = AsyncMock()
     await production_metrics.nats_metrics_callback(
         callback, environment="production", meter_provider=provider
-    )(
-        SimpleNamespace(subject=subject, data=b"payload")
-    )
+    )(SimpleNamespace(subject=subject, data=b"payload"))
     metrics = exported_metrics(reader)
     point = metrics["petrosa_nats_message_size_bytes"].data.data_points[0]
     assert point.attributes["nats_subject_family"] == (
