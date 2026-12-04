@@ -10,6 +10,7 @@ def setup_test_env():
     os.environ["LLM_PROVIDER"] = "mock"
     os.environ["VECTOR_PROVIDER"] = "mock"
     os.environ["NATS_URL"] = "nats://localhost:4222"
+    os.environ["DEPLOYMENT_TIER"] = "qa"
     os.environ["REDIS_URL"] = "redis://localhost:6379"
     os.environ["DATA_MANAGER_URL"] = "http://data-manager"
     os.environ["TRADEENGINE_URL"] = "http://tradeengine"

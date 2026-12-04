@@ -47,6 +47,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
+from cio.core.metrics import nats_metrics_callback
+
 try:
     from datetime import UTC
 except ImportError:  # pragma: no cover — py310 compatibility
@@ -175,6 +177,7 @@ class CIOHealthEvaluator:
         self,
         nats_client: NATS,
         *,
+        environment: str,
         window: timedelta = timedelta(seconds=60),
         emit_interval: timedelta = timedelta(seconds=15),
         stable_ticks_required: int = 2,
@@ -183,8 +186,10 @@ class CIOHealthEvaluator:
         min_intents_for_silence_check: int = 3,
         silence_min_age: timedelta = timedelta(seconds=20),
         on_emit: Callable[[str, str], Awaitable[None]] | None = None,
+        meter_provider=None,
     ) -> None:
         self._nc = nats_client
+        self._environment = environment
         self._window = window
         self._emit_interval = emit_interval
         self._stable_ticks_required = max(1, stable_ticks_required)
@@ -193,6 +198,7 @@ class CIOHealthEvaluator:
         self._min_intents_for_silence_check = min_intents_for_silence_check
         self._silence_min_age = silence_min_age
         self._on_emit = on_emit
+        self._meter_provider = meter_provider
 
         self._decisions: deque[_DecisionRecord] = deque()
         self._intents: deque[_EventTick] = deque()
@@ -219,10 +225,29 @@ class CIOHealthEvaluator:
 
     async def start(self) -> None:
         self._decision_sub = await self._nc.subscribe(
-            DECISION_AUDIT_PATTERN, cb=self._on_decision
+            DECISION_AUDIT_PATTERN,
+            cb=nats_metrics_callback(
+                self._on_decision,
+                environment=self._environment,
+                meter_provider=self._meter_provider,
+            ),
         )
-        self._intent_sub = await self._nc.subscribe(INTENT_PATTERN, cb=self._on_intent)
-        self._signal_sub = await self._nc.subscribe(SIGNAL_PATTERN, cb=self._on_signal)
+        self._intent_sub = await self._nc.subscribe(
+            INTENT_PATTERN,
+            cb=nats_metrics_callback(
+                self._on_intent,
+                environment=self._environment,
+                meter_provider=self._meter_provider,
+            ),
+        )
+        self._signal_sub = await self._nc.subscribe(
+            SIGNAL_PATTERN,
+            cb=nats_metrics_callback(
+                self._on_signal,
+                environment=self._environment,
+                meter_provider=self._meter_provider,
+            ),
+        )
         self._emit_task = asyncio.create_task(self._emit_loop())
         logger.info(
             "cio_health_evaluator_started",

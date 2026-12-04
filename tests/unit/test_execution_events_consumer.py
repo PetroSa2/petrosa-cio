@@ -75,7 +75,7 @@ def test_rejected_event_is_not_closing():
 @pytest.mark.asyncio
 async def test_consumer_starts_and_subscribes():
     nc = _make_nats_client()
-    consumer = ExecutionEventsConsumer(nats_client=nc)
+    consumer = ExecutionEventsConsumer(nats_client=nc, environment="qa")
     await consumer.start()
 
     nc.subscribe.assert_awaited_once()
@@ -89,7 +89,7 @@ async def test_consumer_stop_unsubscribes():
     mock_sub = AsyncMock()
     nc.subscribe = AsyncMock(return_value=mock_sub)
 
-    consumer = ExecutionEventsConsumer(nats_client=nc)
+    consumer = ExecutionEventsConsumer(nats_client=nc, environment="qa")
     await consumer.start()
     await consumer.stop()
 
@@ -99,7 +99,7 @@ async def test_consumer_stop_unsubscribes():
 @pytest.mark.asyncio
 async def test_consumer_stop_idempotent_when_not_started():
     nc = _make_nats_client()
-    consumer = ExecutionEventsConsumer(nats_client=nc)
+    consumer = ExecutionEventsConsumer(nats_client=nc, environment="qa")
     await consumer.stop()  # must not raise
 
 
@@ -117,7 +117,10 @@ async def test_full_close_fires_record_exit_and_remove_position():
     review_loop.remove_position = MagicMock()
 
     consumer = ExecutionEventsConsumer(
-        nats_client=nc, portfolio_tracker=tracker, position_review_loop=review_loop
+        nats_client=nc,
+        portfolio_tracker=tracker,
+        position_review_loop=review_loop,
+        environment="qa",
     )
     msg = _make_nats_msg(
         "execution.events.iceberg_detector",
@@ -144,7 +147,10 @@ async def test_missing_client_order_id_falls_back_to_strategy_id():
     review_loop = MagicMock()
 
     consumer = ExecutionEventsConsumer(
-        nats_client=nc, portfolio_tracker=tracker, position_review_loop=review_loop
+        nats_client=nc,
+        portfolio_tracker=tracker,
+        position_review_loop=review_loop,
+        environment="qa",
     )
     msg = _make_nats_msg(
         "execution.events.momentum_v3",
@@ -163,7 +169,10 @@ async def test_partial_close_does_not_retire_position():
     review_loop = MagicMock()
 
     consumer = ExecutionEventsConsumer(
-        nats_client=nc, portfolio_tracker=tracker, position_review_loop=review_loop
+        nats_client=nc,
+        portfolio_tracker=tracker,
+        position_review_loop=review_loop,
+        environment="qa",
     )
     msg = _make_nats_msg(
         "execution.events.iceberg_detector",
@@ -186,7 +195,9 @@ async def test_placed_event_does_not_retire_position():
     tracker = AsyncMock()
     tracker.record_exit = AsyncMock()
 
-    consumer = ExecutionEventsConsumer(nats_client=nc, portfolio_tracker=tracker)
+    consumer = ExecutionEventsConsumer(
+        nats_client=nc, portfolio_tracker=tracker, environment="qa"
+    )
     msg = _make_nats_msg(
         "execution.events.iceberg_detector",
         {"event_type": "placed", "strategy_id": "iceberg_detector"},
@@ -202,7 +213,9 @@ async def test_missing_strategy_id_is_a_noop_not_an_error():
     tracker = AsyncMock()
     tracker.record_exit = AsyncMock()
 
-    consumer = ExecutionEventsConsumer(nats_client=nc, portfolio_tracker=tracker)
+    consumer = ExecutionEventsConsumer(
+        nats_client=nc, portfolio_tracker=tracker, environment="qa"
+    )
     msg = _make_nats_msg(
         "execution.events.unknown",
         {"event_type": "filled", "position_status": "closed", "strategy_id": ""},
@@ -220,7 +233,10 @@ async def test_works_without_position_review_loop_wired():
     tracker.record_exit = AsyncMock()
 
     consumer = ExecutionEventsConsumer(
-        nats_client=nc, portfolio_tracker=tracker, position_review_loop=None
+        nats_client=nc,
+        portfolio_tracker=tracker,
+        position_review_loop=None,
+        environment="qa",
     )
     msg = _make_nats_msg(
         "execution.events.iceberg_detector",
@@ -241,7 +257,9 @@ async def test_drops_invalid_json_gracefully():
     tracker = AsyncMock()
     tracker.record_exit = AsyncMock()
 
-    consumer = ExecutionEventsConsumer(nats_client=nc, portfolio_tracker=tracker)
+    consumer = ExecutionEventsConsumer(
+        nats_client=nc, portfolio_tracker=tracker, environment="qa"
+    )
     msg = MagicMock()
     msg.subject = "execution.events.iceberg_detector"
     msg.data = b"not-json"
