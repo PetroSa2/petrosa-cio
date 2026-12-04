@@ -165,6 +165,10 @@ async def test_cold_cold_invokes_both_personas_and_caches_both():
         cached_keys = {c.args[0] for c in cache.set.call_args_list}
         assert f"regime:{context.strategy_id}" in cached_keys
         assert f"strategy:{context.strategy_id}" in cached_keys
+        # Redis key families regime:* and strategy:* are 900s LLM result caches.
+        ttls = {c.args[0]: c.kwargs["ttl"] for c in cache.set.call_args_list}
+        assert ttls[f"regime:{context.strategy_id}"] == 900
+        assert ttls[f"strategy:{context.strategy_id}"] == 900
 
         MockClassifier.return_value.classify.assert_awaited_once()
         args, _ = MockClassifier.return_value.classify.call_args
