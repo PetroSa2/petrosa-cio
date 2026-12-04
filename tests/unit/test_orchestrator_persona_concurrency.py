@@ -1,19 +1,7 @@
-"""Unit tests for #234 AC1 — concurrent regime/strategy persona resolution.
+"""Unit tests for the regime source and the strategy cache in `Orchestrator.run`.
 
-`Orchestrator.run`'s regime_analyst.classify and strategy_assessor.assess
-calls are independent (both take only `context`) but were previously run
-sequentially under NurseEnforcer's single umbrella audit timeout. They now
-resolve concurrently via `asyncio.gather`, with each resolver short-
-circuiting to a cached value with no I/O when available. These tests cover
-the three cache-state permutations that matter:
-
-  1. COLD/COLD  — neither cached: both personas invoked, both results cached.
-  2. HOT/HOT    — both cached: neither persona invoked at all.
-  3. HOT/COLD   — regime cached, strategy not: only strategy_assessor called.
-
-This also closes the patch-coverage gap flagged on PR #235 for the
-cache-hit branches in `Orchestrator.run`, which were untested before this
-refactor touched those exact lines.
+The regime is data-manager's (`context.regime`, petrosa-cio#394): no LLM regime stage runs and no regime is
+cached. The strategy assessor still runs on a cold cache and is skipped on a hot one.
 """
 
 from __future__ import annotations
@@ -85,18 +73,6 @@ def _make_context() -> TriggerContext:
     )
 
 
-def _make_regime_result() -> RegimeResult:
-    return RegimeResult(
-        regime=RegimeEnum.RANGING,
-        regime_confidence=ConfidenceLevel.HIGH,
-        volatility_level=VolatilityLevel.MEDIUM,
-        primary_signal="cached",
-        confidence=1.0,
-        fit=RegimeFit.GOOD,
-        thought_trace="cached",
-    )
-
-
 def _make_strategy_result():
     from cio.models import ActivationRecommendation, HealthStatus, StrategyResult
 
@@ -137,19 +113,15 @@ def _patched_engine_no_block():
 
 
 @pytest.mark.asyncio
-async def test_cold_cold_invokes_both_personas_and_caches_both():
-    """Neither surface cached: both personas are invoked (concurrently) and cached."""
+async def test_cold_strategy_runs_assessor_and_uses_context_regime():
+    """Strategy not cached: the assessor runs and is cached; the classifier gets the data-manager regime."""
     with (
         patch("cio.core.orchestrator.CodeEngine") as MockEngine,
-        patch("cio.core.orchestrator.RegimeAnalyst") as MockRegime,
         patch("cio.core.orchestrator.StrategyAssessor") as MockStrategy,
         patch("cio.core.orchestrator.ActionClassifier") as MockClassifier,
     ):
         MockEngine.run.return_value = _patched_engine_no_block()
-
-        regime_result = _make_regime_result()
         strategy_result = _make_strategy_result()
-        MockRegime.return_value.classify = AsyncMock(return_value=regime_result)
         MockStrategy.return_value.assess = AsyncMock(return_value=strategy_result)
         MockClassifier.return_value.classify = AsyncMock(return_value=MagicMock())
 
@@ -159,79 +131,76 @@ async def test_cold_cold_invokes_both_personas_and_caches_both():
 
         await orchestrator.run(context)
 
-        MockRegime.return_value.classify.assert_awaited_once_with(context)
         MockStrategy.return_value.assess.assert_awaited_once_with(context)
-
         cached_keys = {c.args[0] for c in cache.set.call_args_list}
-        assert f"regime:{context.strategy_id}" in cached_keys
-        assert f"strategy:{context.strategy_id}" in cached_keys
+        assert cached_keys == {f"strategy:{context.strategy_id}"}
 
-        MockClassifier.return_value.classify.assert_awaited_once()
         args, _ = MockClassifier.return_value.classify.call_args
-        assert args[2] is regime_result
+        assert args[2] is context.regime
         assert args[3] is strategy_result
 
 
 @pytest.mark.asyncio
-async def test_hot_hot_skips_both_personas():
-    """Both surfaces cached: neither persona is invoked at all."""
+async def test_hot_strategy_skips_assessor():
+    """Strategy cached: the assessor is not invoked and nothing is cached."""
     with (
         patch("cio.core.orchestrator.CodeEngine") as MockEngine,
-        patch("cio.core.orchestrator.RegimeAnalyst") as MockRegime,
         patch("cio.core.orchestrator.StrategyAssessor") as MockStrategy,
         patch("cio.core.orchestrator.ActionClassifier") as MockClassifier,
     ):
         MockEngine.run.return_value = _patched_engine_no_block()
         MockClassifier.return_value.classify = AsyncMock(return_value=MagicMock())
 
-        regime_result = _make_regime_result()
         strategy_result = _make_strategy_result()
         cache = _mock_cache(
-            regime_json=regime_result.model_dump_json(),
-            strategy_json=strategy_result.model_dump_json(),
+            regime_json=None, strategy_json=strategy_result.model_dump_json()
         )
         orchestrator = Orchestrator(cache=cache)
         context = _make_context()
 
         await orchestrator.run(context)
 
-        MockRegime.return_value.classify.assert_not_called()
         MockStrategy.return_value.assess.assert_not_called()
-        # No fresh values to cache — cache.set should not be called for
-        # either surface on a full cache hit.
         cache.set.assert_not_called()
-
-        MockClassifier.return_value.classify.assert_awaited_once()
         args, _ = MockClassifier.return_value.classify.call_args
-        assert args[2] == regime_result
+        assert args[2] is context.regime
         assert args[3] == strategy_result
 
 
 @pytest.mark.asyncio
-async def test_hot_cold_mix_only_invokes_missing_persona():
-    """Regime cached, strategy not: only strategy_assessor.assess is invoked."""
+async def test_no_regime_classifier_call_and_missing_regime_not_invented():
+    """The LLM never sees a regime prompt; a missing data-manager regime reaches the classifier unchanged."""
+    from cio.models.enums import RegimeEnum as R
+
+    client = MagicMock()
+    client.complete_with_schema = AsyncMock()
     with (
         patch("cio.core.orchestrator.CodeEngine") as MockEngine,
-        patch("cio.core.orchestrator.RegimeAnalyst") as MockRegime,
         patch("cio.core.orchestrator.StrategyAssessor") as MockStrategy,
         patch("cio.core.orchestrator.ActionClassifier") as MockClassifier,
     ):
         MockEngine.run.return_value = _patched_engine_no_block()
-        strategy_result = _make_strategy_result()
-        MockStrategy.return_value.assess = AsyncMock(return_value=strategy_result)
-        MockClassifier.return_value.classify = AsyncMock(return_value=MagicMock())
-
-        regime_result = _make_regime_result()
-        cache = _mock_cache(
-            regime_json=regime_result.model_dump_json(), strategy_json=None
+        MockStrategy.return_value.assess = AsyncMock(
+            return_value=_make_strategy_result()
         )
-        orchestrator = Orchestrator(cache=cache)
-        context = _make_context()
+        MockClassifier.return_value.classify = AsyncMock(return_value=MagicMock())
+        context = _make_context().model_copy(
+            update={
+                "regime": RegimeResult(
+                    regime=R.CHOPPY,
+                    regime_confidence=ConfidenceLevel.LOW,
+                    volatility_level=VolatilityLevel.MEDIUM,
+                    primary_signal="timeout",
+                    thought_trace="missing",
+                )
+            }
+        )
+        orchestrator = Orchestrator(client, cache=_mock_cache(None, None))
 
         await orchestrator.run(context)
 
-        MockRegime.return_value.classify.assert_not_called()
-        MockStrategy.return_value.assess.assert_awaited_once_with(context)
-
-        cached_keys = {c.args[0] for c in cache.set.call_args_list}
-        assert cached_keys == {f"strategy:{context.strategy_id}"}
+        assert not hasattr(orchestrator, "regime_analyst")
+        client.complete_with_schema.assert_not_called()
+        args, _ = MockClassifier.return_value.classify.call_args
+        assert args[2] is context.regime
+        assert args[2].primary_signal == "timeout"

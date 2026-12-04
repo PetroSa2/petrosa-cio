@@ -34,7 +34,6 @@ from cio.models.decision import is_safe_default
 from cio.models.enums import RejectionSource
 from cio.models.net_ev import DrawdownState
 from cio.personas.action_classifier import PROMPT_ID as ACTION_PROMPT_ID
-from cio.personas.regime_analyst import PROMPT_ID as REGIME_PROMPT_ID
 from cio.personas.strategy_assessor import PROMPT_ID as STRATEGY_PROMPT_ID
 
 
@@ -139,19 +138,6 @@ class ScriptedClient(CIO_LLM_Client):
             return _raw(prompt_id, content='{"error": "MISSING_INPUT"}')
         if failure == "validation":
             return _raw(prompt_id, content="not json at all")
-        if prompt_id == REGIME_PROMPT_ID:
-            return _raw(
-                prompt_id,
-                content=json.dumps(
-                    {
-                        "regime": "ranging",
-                        "regime_confidence": "high",
-                        "volatility_level": "medium",
-                        "primary_signal": "ok",
-                        "thought_trace": "ok",
-                    }
-                ),
-            )
         if prompt_id == STRATEGY_PROMPT_ID:
             return _raw(
                 prompt_id,
@@ -210,40 +196,15 @@ async def test_classifier_outage_pauses_strategy(monkeypatch, failure):
 
 
 @pytest.mark.asyncio
-async def test_upstream_outage_pauses_without_classifier_call():
-    client = ScriptedClient({REGIME_PROMPT_ID: "transport"})
+async def test_strategy_outage_skips_classifier():
+    client = ScriptedClient({STRATEGY_PROMPT_ID: "transport"})
     orchestrator = Orchestrator(client, _mock_cache(None, None))
 
     decision = await orchestrator.run(_make_context())
 
     assert decision.action == ActionType.EXECUTE
-    assert REGIME_PROMPT_ID in decision.justification
+    assert STRATEGY_PROMPT_ID in decision.justification
     assert ACTION_PROMPT_ID not in client.calls
-
-
-@pytest.mark.parametrize("failed_prompt", [REGIME_PROMPT_ID, STRATEGY_PROMPT_ID])
-@pytest.mark.asyncio
-async def test_each_upstream_outage_skips_classifier(failed_prompt):
-    client = ScriptedClient({failed_prompt: "transport"})
-    orchestrator = Orchestrator(client, _mock_cache(None, None))
-
-    decision = await orchestrator.run(_make_context())
-
-    assert decision.action == ActionType.EXECUTE
-    assert failed_prompt in decision.justification
-    assert ACTION_PROMPT_ID not in client.calls
-
-
-@pytest.mark.asyncio
-async def test_both_upstream_outages_list_both_stages():
-    client = ScriptedClient(
-        {REGIME_PROMPT_ID: "transport", STRATEGY_PROMPT_ID: "transport"}
-    )
-    orchestrator = Orchestrator(client, _mock_cache(None, None))
-
-    decision = await orchestrator.run(_make_context())
-
-    assert f"{REGIME_PROMPT_ID},{STRATEGY_PROMPT_ID}" in decision.justification
 
 
 @pytest.mark.asyncio
@@ -255,7 +216,7 @@ async def test_safe_default_results_are_not_cached():
     await orchestrator.run(_make_context())
 
     keys = [call.args[0] for call in cache.set.call_args_list]
-    assert any(key.startswith("regime:") for key in keys)
+    assert not any(key.startswith("regime:") for key in keys)
     assert not any(key.startswith("strategy:") for key in keys)
 
 
@@ -310,7 +271,6 @@ async def test_deterministic_bypass_is_not_an_outage(monkeypatch):
     monkeypatch.setenv("NURSE_USE_LLM_REASONING", "false")
     client = ScriptedClient(
         {
-            REGIME_PROMPT_ID: "transport",
             STRATEGY_PROMPT_ID: "transport",
             ACTION_PROMPT_ID: "transport",
         }
@@ -390,7 +350,7 @@ def test_deterministic_fallback_skips_a_hard_gate():
             hard_blocked=True,
             block_reason="exposure gate failed",
         ),
-        regime_result=SAFE_DEFAULTS[REGIME_PROMPT_ID],
+        regime_result=SAFE_DEFAULTS["PETROSA_PROMPT_REGIME_CLASSIFIER"],
         strategy_result=SAFE_DEFAULTS[STRATEGY_PROMPT_ID],
         failed_stages=[ACTION_PROMPT_ID],
     )
@@ -415,7 +375,7 @@ def test_deterministic_fallback_updates_probe_sizing_record():
                 final_size_usd=500.0,
             ),
         ),
-        regime_result=SAFE_DEFAULTS[REGIME_PROMPT_ID],
+        regime_result=SAFE_DEFAULTS["PETROSA_PROMPT_REGIME_CLASSIFIER"],
         strategy_result=SAFE_DEFAULTS[STRATEGY_PROMPT_ID],
         failed_stages=[ACTION_PROMPT_ID],
     )
@@ -439,3 +399,22 @@ def test_llm_fallback_mode_defaults_to_deterministic_and_rejects_unknown(monkeyp
 
     monkeypatch.setenv("CIO_LLM_FALLBACK_MODE", "unsupported")
     assert llm_fallback_mode() == "deterministic"
+
+
+@pytest.mark.parametrize("confidence", [ConfidenceLevel.HIGH, ConfidenceLevel.LOW])
+@pytest.mark.asyncio
+async def test_decision_uses_the_data_manager_regime_without_an_llm_regime_call(
+    confidence,
+):
+    """petrosa-cio#394: the decision carries the data-manager regime; no regime prompt is sent."""
+    client = ScriptedClient()
+    orchestrator = Orchestrator(client, _mock_cache(None, None))
+    context = _make_context()
+    context.regime = context.regime.model_copy(update={"regime_confidence": confidence})
+
+    decision = await orchestrator.run(context)
+
+    assert decision.action == ActionType.EXECUTE
+    assert decision.regime_confidence == confidence
+    assert "PETROSA_PROMPT_REGIME_CLASSIFIER" not in client.calls
+    assert ACTION_PROMPT_ID in client.calls

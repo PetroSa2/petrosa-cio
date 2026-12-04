@@ -75,7 +75,6 @@ def test_enforce_mode_runs_the_engine_with_calibrated_context(monkeypatch) -> No
 
     from test_orchestrator_persona_concurrency import (
         _make_context,
-        _make_regime_result,
         _make_strategy_result,
         _mock_cache,
         _patched_engine_no_block,
@@ -88,12 +87,10 @@ def test_enforce_mode_runs_the_engine_with_calibrated_context(monkeypatch) -> No
     monkeypatch.setenv("CIO_CALIBRATION_MODE", "enforce")
     with (
         patch("cio.core.orchestrator.CodeEngine") as engine,
-        patch("cio.core.orchestrator.RegimeAnalyst") as regime,
         patch("cio.core.orchestrator.StrategyAssessor") as strategy,
         patch("cio.core.orchestrator.ActionClassifier") as classifier,
     ):
         engine.run.return_value = _patched_engine_no_block()
-        regime.return_value.classify = AsyncMock(return_value=_make_regime_result())
         strategy.return_value.assess = AsyncMock(return_value=_make_strategy_result())
         classifier.return_value.classify = AsyncMock(return_value=MagicMock())
         orchestrator = Orchestrator(
@@ -115,7 +112,6 @@ def test_log_only_mode_computes_diagnostics_without_replacing_context(
 
     from test_orchestrator_persona_concurrency import (
         _make_context,
-        _make_regime_result,
         _make_strategy_result,
         _mock_cache,
         _patched_engine_no_block,
@@ -128,12 +124,10 @@ def test_log_only_mode_computes_diagnostics_without_replacing_context(
     monkeypatch.setenv("CIO_CALIBRATION_MODE", "log_only")
     with (
         patch("cio.core.orchestrator.CodeEngine") as engine,
-        patch("cio.core.orchestrator.RegimeAnalyst") as regime,
         patch("cio.core.orchestrator.StrategyAssessor") as strategy,
         patch("cio.core.orchestrator.ActionClassifier") as classifier,
     ):
         engine.run.return_value = _patched_engine_no_block()
-        regime.return_value.classify = AsyncMock(return_value=_make_regime_result())
         strategy.return_value.assess = AsyncMock(return_value=_make_strategy_result())
         classifier.return_value.classify = AsyncMock(return_value=MagicMock())
         orchestrator = Orchestrator(
