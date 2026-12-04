@@ -20,6 +20,21 @@ async def test_hash_values_decode_and_nx_is_forwarded():
 
 
 @pytest.mark.asyncio
+async def test_hash_set_applies_ttl_and_rejects_no_ttl():
+    redis = AsyncMock()
+    cache = AsyncRedisCache(redis)
+
+    await cache.hset("key", "field", "value", ttl=60)
+
+    redis.hset.assert_awaited_once_with("key", "field", "value")
+    redis.expire.assert_awaited_once_with("key", 60)
+
+    redis.reset_mock()
+    await cache.hset("key", "field", "value", ttl=0)
+    redis.expire.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_hash_operations_fail_closed():
     redis = AsyncMock()
     redis.hget.side_effect = RuntimeError("down")

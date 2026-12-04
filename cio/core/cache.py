@@ -72,9 +72,12 @@ class AsyncRedisCache:
             logger.error(f"Redis hget error for key {key}: {e}")
             return None
 
-    async def hset(self, key: str, field: str, value: str) -> None:
+    async def hset(self, key: str, field: str, value: str, ttl: int = 900) -> None:
         try:
+            if ttl <= 0:
+                raise ValueError("hash cache TTL must be positive")
             await self.redis.hset(key, field, value)
+            await self.redis.expire(key, ttl)
         except Exception as e:
             logger.error(f"Redis hset error for key {key}: {e}")
 

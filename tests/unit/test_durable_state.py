@@ -22,6 +22,46 @@ def entry_json(strategy_id: str) -> str:
 
 
 @pytest.mark.asyncio
+async def test_state_store_round_trips_and_lists_entries():
+    requests: list[httpx.Request] = []
+    payload = json.loads(entry_json("doji"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET" and request.url.path.endswith("/doji"):
+            return httpx.Response(
+                200, json={**payload, "updated_at": "2026-01-01T00:00:00Z"}
+            )
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"entries": [{**payload, "updated_at": "2026-01-01T00:00:00Z"}]},
+            )
+        return httpx.Response(200, json=payload)
+
+    store = DataManagerStateStore("http://data-manager", "cio_auto_resume")
+    await store._client.aclose()
+    store._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert json.loads(await store.get("doji")) == payload
+    assert list(await store.all()) == ["doji"]
+    await store.put("doji", entry_json("doji"))
+    await store.delete("doji")
+    assert requests[0].headers["X-Petrosa-Namespace"] == "cio_auto_resume"
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_state_store_missing_entry_returns_none():
+    store = DataManagerStateStore("http://data-manager", "cio_auto_resume")
+    await store._client.aclose()
+    store._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(404))
+    )
+    assert await store.get("missing") is None
+    await store.close()
+
+
+@pytest.mark.asyncio
 async def test_state_store_put_matches_data_manager_pause_entry_contract():
     requests: list[httpx.Request] = []
     allowed = {
