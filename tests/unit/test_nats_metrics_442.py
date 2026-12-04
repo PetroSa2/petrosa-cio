@@ -110,7 +110,7 @@ def _subscription_client():
 
 @pytest.mark.asyncio
 async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypatch):
-    reader, _ = metric_reader
+    reader, _, provider = metric_reader
     from cio.core.listener import NATSListener
 
     listener = NATSListener(MagicMock(), MagicMock(), MagicMock(), MagicMock())
@@ -185,7 +185,7 @@ async def test_component_start_captures_wrapped_callback(
 
 @pytest.mark.asyncio
 async def test_health_evaluator_wraps_all_three_subscriptions(metric_reader):
-    reader, _ = metric_reader
+    reader, _, provider = metric_reader
     nc = _subscription_client()
     evaluator = CIOHealthEvaluator(nc, environment="production")
     await evaluator.start()
