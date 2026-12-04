@@ -44,12 +44,14 @@ class NATSListener:
         context_builder: ContextBuilder,
         router: OutputRouter,
         arbiter: SignalArbiter | None = None,
+        meter_provider=None,
     ):
         self.nc = nats_client
         self.enforcer = enforcer
         self.context_builder = context_builder
         self.router = router
         self.arbiter = arbiter
+        self.meter_provider = meter_provider
         self.subscription = None
 
     async def start(self, subject: str = "trade.intent.*"):
@@ -57,7 +59,9 @@ class NATSListener:
         self.subscription = await self.nc.subscribe(
             subject,
             cb=nats_metrics_callback(
-                self._handle_message, environment=deployment_environment()
+                self._handle_message,
+                environment=deployment_environment(),
+                meter_provider=self.meter_provider,
             ),
         )
         logger.info(f"NATS Listener started on subject: {subject}")

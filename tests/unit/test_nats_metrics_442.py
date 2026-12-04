@@ -108,7 +108,7 @@ async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypat
     reader, provider, _ = metric_reader
     from cio.core.listener import NATSListener
 
-    listener = NATSListener(MagicMock(), MagicMock(), MagicMock(), MagicMock())
+    listener = NATSListener(MagicMock(), MagicMock(), MagicMock(), MagicMock(), meter_provider=provider)
     nc = _subscription_client()
     listener.nc = nc
     monkeypatch.setenv("DEPLOYMENT_TIER", "production")
@@ -168,7 +168,7 @@ async def test_component_start_captures_wrapped_callback(
 async def test_health_evaluator_wraps_all_three_subscriptions(metric_reader):
     reader, provider, _ = metric_reader
     nc = _subscription_client()
-    evaluator = CIOHealthEvaluator(nc, environment="production")
+    evaluator = CIOHealthEvaluator(nc, environment="production", meter_provider=provider)
     await evaluator.start()
     assert len(nc.subscribe.call_args_list) == 3
     for call in nc.subscribe.call_args_list:

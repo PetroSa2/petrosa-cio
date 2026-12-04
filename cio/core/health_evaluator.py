@@ -186,6 +186,7 @@ class CIOHealthEvaluator:
         min_intents_for_silence_check: int = 3,
         silence_min_age: timedelta = timedelta(seconds=20),
         on_emit: Callable[[str, str], Awaitable[None]] | None = None,
+        meter_provider=None,
     ) -> None:
         self._nc = nats_client
         self._environment = environment
@@ -197,6 +198,7 @@ class CIOHealthEvaluator:
         self._min_intents_for_silence_check = min_intents_for_silence_check
         self._silence_min_age = silence_min_age
         self._on_emit = on_emit
+        self._meter_provider = meter_provider
 
         self._decisions: deque[_DecisionRecord] = deque()
         self._intents: deque[_EventTick] = deque()
@@ -224,15 +226,15 @@ class CIOHealthEvaluator:
     async def start(self) -> None:
         self._decision_sub = await self._nc.subscribe(
             DECISION_AUDIT_PATTERN,
-            cb=nats_metrics_callback(self._on_decision, environment=self._environment),
+            cb=nats_metrics_callback(self._on_decision, environment=self._environment, meter_provider=self._meter_provider),
         )
         self._intent_sub = await self._nc.subscribe(
             INTENT_PATTERN,
-            cb=nats_metrics_callback(self._on_intent, environment=self._environment),
+            cb=nats_metrics_callback(self._on_intent, environment=self._environment, meter_provider=self._meter_provider),
         )
         self._signal_sub = await self._nc.subscribe(
             SIGNAL_PATTERN,
-            cb=nats_metrics_callback(self._on_signal, environment=self._environment),
+            cb=nats_metrics_callback(self._on_signal, environment=self._environment, meter_provider=self._meter_provider),
         )
         self._emit_task = asyncio.create_task(self._emit_loop())
         logger.info(

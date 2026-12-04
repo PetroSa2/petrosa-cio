@@ -258,6 +258,9 @@ def _validate_qa_shadow_configuration(intent_subject: str) -> None:
 
 async def main():
     deployment_tier = deployment_environment()
+    from opentelemetry import metrics as otel_metrics
+
+    meter_provider = otel_metrics.get_meter_provider()
     app.state.deployment_tier = deployment_tier
     # 0. Enforce prompt-context contract before any service wiring (P1.4-AC3).
     _enforce_prompt_context_contract()
@@ -558,6 +561,7 @@ async def main():
         context_builder=builder,
         router=router,
         arbiter=arbiter,
+        meter_provider=meter_provider,
     )
 
     # #175 (FR60/P1.4-AC7): in-position re-evaluation loop. Only runs when
@@ -614,6 +618,7 @@ async def main():
         portfolio_tracker=orchestrator.portfolio_tracker,
         position_review_loop=position_review_loop,
         environment=deployment_tier,
+        meter_provider=meter_provider,
     )
     app.state.execution_events_consumer = execution_events_consumer
 
@@ -634,7 +639,10 @@ async def main():
     heartbeat_subject = os.getenv("NATS_TOPIC_HEARTBEAT", "cio.heartbeat")
 
     responder = HeartbeatResponder(
-        nats_client=nc, redis_client=redis_client, environment=deployment_tier
+        nats_client=nc,
+        redis_client=redis_client,
+        environment=deployment_tier,
+        meter_provider=meter_provider,
     )
     await responder.start(subject=heartbeat_subject)
 
@@ -648,7 +656,11 @@ async def main():
     logger.info("Evaluator subscriber listening on evaluator.>")
 
     # petrosa_k8s#810 (AC4.1b): subscribe to alerts.> and forward to Telegram.
-    alerts_consumer = AlertsConsumer(nats_client=nc, environment=deployment_tier)
+    alerts_consumer = AlertsConsumer(
+        nats_client=nc,
+        environment=deployment_tier,
+        meter_provider=meter_provider,
+    )
     app.state.alerts_consumer = alerts_consumer
     await alerts_consumer.start()
     logger.info("Alerts consumer listening on alerts.>")
@@ -658,7 +670,11 @@ async def main():
     # evaluator.cio.verdict, closing Outcome 5's 8/8 evaluator coverage
     # gate. Started after the upstream subscriber so the loop has fresh
     # state by the time it ticks.
-    health_evaluator = CIOHealthEvaluator(nats_client=nc, environment=deployment_tier)
+    health_evaluator = CIOHealthEvaluator(
+        nats_client=nc,
+        environment=deployment_tier,
+        meter_provider=meter_provider,
+    )
     app.state.cio_health_evaluator = health_evaluator
     await health_evaluator.start()
     logger.info("CIO health evaluator publishing on evaluator.cio.verdict")
