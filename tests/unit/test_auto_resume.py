@@ -35,18 +35,7 @@ class FakeCache:
     def __init__(self):
         self.hashes: dict[str, str] = {}
         self.values: dict[str, str] = {}
-
-    async def hget(self, key: str, field: str):
-        return self.hashes.get(field)
-
-    async def hset(self, key: str, field: str, value: str):
-        self.hashes[field] = value
-
-    async def hdel(self, key: str, field: str):
-        self.hashes.pop(field, None)
-
-    async def hgetall(self, key: str):
-        return dict(self.hashes)
+        self.lock_ttls: dict[str, int] = {}
 
     async def get(self, key: str):
         return self.values.get(key) or self.hashes.get(key)
@@ -55,6 +44,7 @@ class FakeCache:
         if key in self.values:
             return False
         self.values[key] = value
+        self.lock_ttls[key] = ttl
         return True
 
     async def all(self):
@@ -1133,6 +1123,12 @@ async def test_tick_attempt_limit_probe_failure_lock_and_max_resumes():
     loop = build_loop(clock, cache, registry, http=http)
     await loop.tick()
     assert http.request.await_count == 3
+    # Redis key family cio:auto_resume:lock:* is ephemeral: 120s TTL (docs/REDIS_KEYS.md).
+    assert cache.lock_ttls
+    assert all(
+        key.startswith("cio:auto_resume:lock:") and ttl == 120
+        for key, ttl in cache.lock_ttls.items()
+    )
 
 
 @pytest.mark.asyncio

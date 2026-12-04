@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from cio.core.auto_resume import PauseEntry, migrate_redis_registry
+from cio.core.auto_resume import PauseEntry
 from cio.core.durable_state import DataManagerStateStore
 
 
@@ -47,6 +47,17 @@ async def test_state_store_round_trips_and_lists_entries():
     await store.put("doji", entry_json("doji"))
     await store.delete("doji")
     assert requests[0].headers["X-Petrosa-Namespace"] == "cio_auto_resume"
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_state_store_missing_entry_returns_none():
+    store = DataManagerStateStore("http://data-manager", "cio_auto_resume")
+    await store._client.aclose()
+    store._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(404))
+    )
+    assert await store.get("missing") is None
     await store.close()
 
 
@@ -99,75 +110,9 @@ async def test_state_store_put_matches_data_manager_pause_entry_contract():
     await store.close()
 
 
-@pytest.mark.asyncio
-async def test_state_store_missing_entry_returns_none():
-    store = DataManagerStateStore("http://data-manager", "cio_auto_resume")
-    await store._client.aclose()
-    store._client = httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(404))
-    )
-    assert await store.get("missing") is None
-    await store.close()
-
-
-class FakeRedis:
-    def __init__(self, values: dict[str, str]):
-        self.values = values
-        self.deleted = False
-
-    async def hgetall(self, key: str) -> dict[str, str]:
-        return dict(self.values)
-
-    async def delete(self, key: str) -> None:
-        self.deleted = True
-
-
-class FailingRedis(FakeRedis):
-    async def hgetall(self, key: str) -> dict[str, str]:
-        raise TimeoutError("redis delayed")
-
-
-class FakeStore:
-    def __init__(self, existing: dict[str, str] | None = None):
-        self.values = existing or {}
-        self.puts: list[str] = []
-
-    async def get(self, key: str) -> str | None:
-        return self.values.get(key)
-
-    async def put(self, key: str, value: str) -> None:
-        self.puts.append(key)
-        self.values[key] = value
-
-
-@pytest.mark.asyncio
-async def test_migration_preserves_existing_and_deletes_legacy_hash(caplog):
-    caplog.set_level("INFO")
-    redis = FakeRedis({"doji": entry_json("doji"), "rsi": entry_json("rsi")})
-    store = FakeStore({"doji": entry_json("doji")})
-    await migrate_redis_registry(redis, store)
-    assert store.puts == ["rsi"]
-    assert redis.deleted is True
-    assert "AUTO_RESUME_REGISTRY_MIGRATED count=1" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_migration_failure_preserves_legacy_hash(caplog):
-    caplog.set_level("ERROR")
-    redis = FailingRedis({"doji": entry_json("doji")})
-    store = FakeStore()
-
-    await migrate_redis_registry(redis, store)
-
-    assert redis.deleted is False
-    assert not store.puts
-    assert "AUTO_RESUME_REGISTRY_MIGRATION_FAILED exc_type=TimeoutError" in caplog.text
-
-
 def test_state_store_default_timeout_tolerates_data_manager_tail(monkeypatch):
     monkeypatch.delenv("CIO_AUTO_RESUME_STORE_TIMEOUT_S", raising=False)
     store = DataManagerStateStore("http://data-manager", "cio_auto_resume")
-    # Live data-manager p99 for the registry list was ~6.3s; 2s timed out ~13%.
     assert store.timeout.read == 10.0
     assert store.timeout.write == 10.0
     assert store.timeout.connect == 2.0

@@ -61,12 +61,14 @@ class FakeCache:
 
     def __init__(self) -> None:
         self._store: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
 
     async def get(self, key: str) -> str | None:
         return self._store.get(key)
 
     async def set(self, key: str, value: str, ttl: int = 900) -> None:
         self._store[key] = value
+        self.ttls[key] = ttl
 
     async def delete(self, key: str) -> None:
         self._store.pop(key, None)
@@ -455,3 +457,20 @@ async def test_context_gate_bookkeeping_never_read_by_context_builder():
     assert verdicts == {}
 
     await builder.close()
+
+
+@pytest.mark.asyncio
+async def test_freeze_and_healthy_streak_keys_carry_the_freeze_ttl(monkeypatch):
+    """Redis keys cio:freeze:* (1800s) and cio:context_healthy_streak:* use the freeze TTL."""
+    monkeypatch.delenv("CIO_CONTEXT_GATE_FREEZE_TTL_S", raising=False)
+    cache = FakeCache()
+    strategy_id = "strat-ttl"
+    await apply_context_gate(
+        _make_context(strategy_id=strategy_id, gaps=_STORM_GAPS), cache=cache
+    )
+    await apply_context_gate(
+        _make_context(strategy_id=strategy_id, gaps=[]), cache=cache
+    )
+
+    assert cache.ttls[f"{FREEZE_KEY_PREFIX}{strategy_id}"] == 1800
+    assert cache.ttls[f"{HEALTHY_STREAK_KEY_PREFIX}{strategy_id}"] == 1800

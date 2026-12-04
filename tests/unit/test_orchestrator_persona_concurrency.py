@@ -134,6 +134,9 @@ async def test_cold_strategy_runs_assessor_and_uses_context_regime():
         MockStrategy.return_value.assess.assert_awaited_once_with(context)
         cached_keys = {c.args[0] for c in cache.set.call_args_list}
         assert cached_keys == {f"strategy:{context.strategy_id}"}
+        # Redis key family strategy:* is a 900s LLM result cache (docs/REDIS_KEYS.md).
+        ttls = {c.args[0]: c.kwargs["ttl"] for c in cache.set.call_args_list}
+        assert ttls[f"strategy:{context.strategy_id}"] == 900
 
         args, _ = MockClassifier.return_value.classify.call_args
         assert args[2] is context.regime
