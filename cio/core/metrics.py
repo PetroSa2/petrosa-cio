@@ -6,7 +6,7 @@ from collections import Counter
 from threading import Lock
 
 from opentelemetry import metrics
-from opentelemetry.metrics import CallbackOptions, MeterProvider, Observation
+from opentelemetry.metrics import CallbackOptions, Observation
 
 meter = metrics.get_meter("cio")
 
@@ -50,19 +50,15 @@ NATS_CONSUMER_LATENCY_SECONDS = meter.create_histogram(
 )
 
 
-def nats_metrics_callback(
-    callback, *, environment, meter_provider: MeterProvider | None = None
-):
-    callback_meter = (
-        meter_provider.get_meter("cio") if meter_provider is not None else meter
-    )
-    message_size = callback_meter.create_histogram(
+def nats_metrics_callback(callback, *, environment, meter_provider=None):
+    metric_meter = (meter_provider or metrics.get_meter_provider()).get_meter("cio")
+    message_size = metric_meter.create_histogram(
         "petrosa_nats_message_size_bytes",
         description="NATS message payload size at the CIO listener boundary",
         unit="By",
         explicit_bucket_boundaries_advisory=NATS_SIZE_BUCKETS,
     )
-    consumer_latency = callback_meter.create_histogram(
+    consumer_latency = metric_meter.create_histogram(
         "petrosa_nats_consumer_latency_seconds",
         description="CIO NATS consumer processing latency",
         unit="s",

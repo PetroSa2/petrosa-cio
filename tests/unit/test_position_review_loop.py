@@ -230,7 +230,11 @@ async def test_cadence_skips_removed_positions():
     loop.add_position("s1", "p1")
 
     await loop.start()
-    await asyncio.sleep(0.07)
+    for _ in range(20):
+        if runner.calls:
+            break
+        await asyncio.sleep(0.01)
+    assert runner.calls
     # Remove the position mid-flight.
     loop.remove_position("s1", "p1")
     await asyncio.sleep(0.20)
