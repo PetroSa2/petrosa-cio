@@ -226,15 +226,27 @@ class CIOHealthEvaluator:
     async def start(self) -> None:
         self._decision_sub = await self._nc.subscribe(
             DECISION_AUDIT_PATTERN,
-            cb=nats_metrics_callback(self._on_decision, environment=self._environment, meter_provider=self._meter_provider),
+            cb=nats_metrics_callback(
+                self._on_decision,
+                environment=self._environment,
+                meter_provider=self._meter_provider,
+            ),
         )
         self._intent_sub = await self._nc.subscribe(
             INTENT_PATTERN,
-            cb=nats_metrics_callback(self._on_intent, environment=self._environment, meter_provider=self._meter_provider),
+            cb=nats_metrics_callback(
+                self._on_intent,
+                environment=self._environment,
+                meter_provider=self._meter_provider,
+            ),
         )
         self._signal_sub = await self._nc.subscribe(
             SIGNAL_PATTERN,
-            cb=nats_metrics_callback(self._on_signal, environment=self._environment, meter_provider=self._meter_provider),
+            cb=nats_metrics_callback(
+                self._on_signal,
+                environment=self._environment,
+                meter_provider=self._meter_provider,
+            ),
         )
         self._emit_task = asyncio.create_task(self._emit_loop())
         logger.info(

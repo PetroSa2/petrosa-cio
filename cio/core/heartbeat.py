@@ -22,7 +22,13 @@ class HeartbeatResponder:
     Clients ping 'cio.heartbeat' and receive a status response.
     """
 
-    def __init__(self, nats_client: NATS, redis_client: Any, environment: str, meter_provider=None):
+    def __init__(
+        self,
+        nats_client: NATS,
+        redis_client: Any,
+        environment: str,
+        meter_provider=None,
+    ):
         self.nc = nats_client
         self.redis = redis_client
         self.environment = environment
