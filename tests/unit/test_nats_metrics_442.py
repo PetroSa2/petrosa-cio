@@ -123,17 +123,17 @@ async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypat
 @pytest.mark.parametrize(
     "factory, subject",
     [
-        (lambda nc: HeartbeatResponder(nc, None, "production"), "cio.heartbeat"),
+        (lambda nc, provider: HeartbeatResponder(nc, None, "production", meter_provider=provider), "cio.heartbeat"),
         (
-            lambda nc: AlertsConsumer(nc, "production", MagicMock(is_configured=True)),
+            lambda nc, provider: AlertsConsumer(nc, "production", MagicMock(is_configured=True), meter_provider=provider),
             "alerts.cio",
         ),
         (
-            lambda nc: EvaluatorSubscriber(nc, environment="production"),
+            lambda nc, provider: EvaluatorSubscriber(nc, environment="production", meter_provider=provider),
             "evaluator.cio.verdict",
         ),
         (
-            lambda nc: ExecutionEventsConsumer(nc, "production"),
+            lambda nc, provider: ExecutionEventsConsumer(nc, "production", meter_provider=provider),
             "execution.events.strategy",
         ),
     ],

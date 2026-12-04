@@ -92,9 +92,11 @@ class ExecutionEventsConsumer:
         environment: str,
         portfolio_tracker: PortfolioTracker | None = None,
         position_review_loop: PositionReviewLoop | None = None,
+        meter_provider=None,
     ) -> None:
         self._nc = nats_client
         self._environment = environment
+        self._meter_provider = meter_provider
         self._portfolio_tracker = (
             portfolio_tracker
             if portfolio_tracker is not None
@@ -107,7 +109,9 @@ class ExecutionEventsConsumer:
         self._subscription = await self._nc.subscribe(
             EXECUTION_EVENTS_SUBJECT_PATTERN,
             cb=nats_metrics_callback(
-                self._handle_message, environment=self._environment
+                self._handle_message,
+                environment=self._environment,
+                meter_provider=self._meter_provider,
             ),
         )
         logger.info(
