@@ -199,3 +199,39 @@ def test_deployment_environment_is_allowlisted():
     with patch.dict("os.environ", {"DEPLOYMENT_TIER": "staging"}):
         with pytest.raises(RuntimeError):
             deployment_environment()
+
+
+class _StopStartup(Exception):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ["production", "qa"])
+async def test_startup_uses_validated_deployment_tier(tier, monkeypatch):
+    import cio.main as cio_main
+
+    monkeypatch.setenv("DEPLOYMENT_TIER", tier)
+    monkeypatch.setattr(
+        cio_main,
+        "_enforce_prompt_context_contract",
+        MagicMock(side_effect=_StopStartup),
+    )
+    with pytest.raises(_StopStartup):
+        await cio_main.main()
+    assert cio_main.app.state.deployment_tier == tier
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", [None, "staging"])
+async def test_startup_fails_before_wiring_on_invalid_tier(tier, monkeypatch):
+    import cio.main as cio_main
+
+    if tier is None:
+        monkeypatch.delenv("DEPLOYMENT_TIER", raising=False)
+    else:
+        monkeypatch.setenv("DEPLOYMENT_TIER", tier)
+    contract = MagicMock()
+    monkeypatch.setattr(cio_main, "_enforce_prompt_context_contract", contract)
+    with pytest.raises(RuntimeError):
+        await cio_main.main()
+    contract.assert_not_called()
