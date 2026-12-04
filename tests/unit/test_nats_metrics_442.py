@@ -116,7 +116,7 @@ async def test_listener_start_captures_wrapped_callback(metric_reader, monkeypat
     cb = nc.subscribe.call_args.kwargs["cb"]
     listener._process_message = AsyncMock()
     await cb(SimpleNamespace(subject="trade.intent.BTC", data=b"payload"))
-    assert reader.get_metrics_data()
+    assert_exported_contract(reader)
 
 
 @pytest.mark.asyncio
@@ -143,7 +143,7 @@ async def test_component_start_captures_wrapped_callback(
 ):
     reader, provider, _ = metric_reader
     nc = _subscription_client()
-    component = factory(nc)
+    component = factory(nc, provider)
     await component.start()
     cb = nc.subscribe.call_args.kwargs["cb"]
     if isinstance(component, HeartbeatResponder):
