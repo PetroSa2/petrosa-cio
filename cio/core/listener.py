@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import uuid
 from typing import Protocol
 
@@ -10,10 +11,18 @@ from cio.core import stage_timing
 from cio.core.arbiter import SignalArbiter
 from cio.core.context_builder import ContextBuilder
 from cio.core.drawdown import is_closing_intent
+from cio.core.metrics import nats_metrics_callback
 from cio.core.router import OutputRouter
 from cio.models import DecisionResult, TriggerContext, TriggerType
 
 logger = logging.getLogger(__name__)
+
+
+def deployment_environment() -> str:
+    environment = os.getenv("DEPLOYMENT_TIER")
+    if environment not in {"qa", "production"}:
+        raise RuntimeError("DEPLOYMENT_TIER must be qa or production")
+    return environment
 
 
 class EnforcerProtocol(Protocol):
@@ -35,17 +44,26 @@ class NATSListener:
         context_builder: ContextBuilder,
         router: OutputRouter,
         arbiter: SignalArbiter | None = None,
+        meter_provider=None,
     ):
         self.nc = nats_client
         self.enforcer = enforcer
         self.context_builder = context_builder
         self.router = router
         self.arbiter = arbiter
+        self.meter_provider = meter_provider
         self.subscription = None
 
     async def start(self, subject: str = "trade.intent.*"):
         """Starts the NATS subscription."""
-        self.subscription = await self.nc.subscribe(subject, cb=self._handle_message)
+        self.subscription = await self.nc.subscribe(
+            subject,
+            cb=nats_metrics_callback(
+                self._handle_message,
+                environment=deployment_environment(),
+                meter_provider=self.meter_provider,
+            ),
+        )
         logger.info(f"NATS Listener started on subject: {subject}")
 
     async def stop(self):
@@ -59,6 +77,9 @@ class NATSListener:
         Core message handler.
         Extracts correlation_id and triggers the reasoning loop.
         """
+        await self._process_message(msg)
+
+    async def _process_message(self, msg: Msg):
         # 1. Extract Correlation ID from headers or generate new one.
         correlation_id = msg.headers.get("correlation_id") if msg.headers else None
         if not correlation_id:

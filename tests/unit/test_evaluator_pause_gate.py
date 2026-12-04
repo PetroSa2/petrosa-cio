@@ -35,7 +35,7 @@ def _msg(subject: str, payload: dict) -> SimpleNamespace:
 
 @pytest.fixture
 def subscriber(mock_nats_client):
-    return EvaluatorSubscriber(nats_client=mock_nats_client)
+    return EvaluatorSubscriber(nats_client=mock_nats_client, environment="qa")
 
 
 @pytest.mark.asyncio

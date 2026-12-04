@@ -150,7 +150,6 @@ async def test_orchestrator_non_context_hard_block_skips_action_classifier():
     with (
         patch.dict(os.environ, {"NURSE_USE_LLM_REASONING": "true"}),
         patch("cio.core.orchestrator.CodeEngine") as engine,
-        patch("cio.core.orchestrator.RegimeAnalyst") as regime,
         patch("cio.core.orchestrator.StrategyAssessor") as strategy,
         patch("cio.core.orchestrator.ActionClassifier") as classifier,
         patch("cio.core.orchestrator.DecisionAssembler.assemble") as assemble,
@@ -159,9 +158,6 @@ async def test_orchestrator_non_context_hard_block_skips_action_classifier():
             hard_blocked=True,
             block_reason="Global drawdown hard block",
             block_context_fallback=False,
-        )
-        regime.return_value.classify = AsyncMock(
-            return_value=build_test_context().regime
         )
         strategy.return_value.assess = AsyncMock(
             return_value=StrategyResult(
@@ -190,7 +186,6 @@ async def test_orchestrator_non_context_hard_block_skips_action_classifier():
     classifier.return_value.classify.assert_not_awaited()
     engine.run.assert_called_once()
     assert engine.run.return_value.block_context_fallback is False
-    regime.return_value.classify.assert_not_awaited()
     strategy.return_value.assess.assert_not_awaited()
     assemble.assert_called_once()
     assert decision is decision_result
@@ -521,7 +516,9 @@ async def test_concurrent_builds_keep_qa_shadow_marker_on_failing_call_only():
 
 @pytest.mark.asyncio
 async def test_portfolio_context_unavailable_dominance_yields_specific_unhealthy():
-    evaluator = CIOHealthEvaluator(MagicMock(), missing_context_threshold=0.5)
+    evaluator = CIOHealthEvaluator(
+        MagicMock(), environment="qa", missing_context_threshold=0.5
+    )
     for _ in range(4):
         await evaluator._on_decision(
             MagicMock(
@@ -542,7 +539,9 @@ async def test_portfolio_context_unavailable_dominance_yields_specific_unhealthy
 
 @pytest.mark.asyncio
 async def test_portfolio_context_unavailable_minority_does_not_trip_specific_reason():
-    evaluator = CIOHealthEvaluator(MagicMock(), missing_context_threshold=0.5)
+    evaluator = CIOHealthEvaluator(
+        MagicMock(), environment="qa", missing_context_threshold=0.5
+    )
     await evaluator._on_decision(
         MagicMock(
             data=b'{"action":"block","thought_trace":"PORTFOLIO_CONTEXT_UNAVAILABLE"}'

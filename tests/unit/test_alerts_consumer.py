@@ -167,7 +167,7 @@ async def test_alerts_consumer_starts_and_subscribes():
     telegram = MagicMock(spec=TelegramChannel)
     telegram.is_configured = True
 
-    consumer = AlertsConsumer(nats_client=nc, telegram=telegram)
+    consumer = AlertsConsumer(nats_client=nc, telegram=telegram, environment="qa")
     await consumer.start()
 
     nc.subscribe.assert_awaited_once()
@@ -183,7 +183,7 @@ async def test_alerts_consumer_stop_unsubscribes():
     telegram = MagicMock(spec=TelegramChannel)
     telegram.is_configured = True
 
-    consumer = AlertsConsumer(nats_client=nc, telegram=telegram)
+    consumer = AlertsConsumer(nats_client=nc, telegram=telegram, environment="qa")
     await consumer.start()
     await consumer.stop()
 
@@ -193,7 +193,7 @@ async def test_alerts_consumer_stop_unsubscribes():
 @pytest.mark.asyncio
 async def test_alerts_consumer_stop_idempotent_when_not_started():
     nc = _make_nats_client()
-    consumer = AlertsConsumer(nats_client=nc)
+    consumer = AlertsConsumer(nats_client=nc, environment="qa")
     await consumer.stop()  # must not raise
 
 
@@ -204,7 +204,7 @@ async def test_alerts_consumer_forwards_valid_message():
     telegram.is_configured = True
     telegram.send = AsyncMock(return_value=True)
 
-    consumer = AlertsConsumer(nats_client=nc, telegram=telegram)
+    consumer = AlertsConsumer(nats_client=nc, telegram=telegram, environment="qa")
     msg = _make_nats_msg(
         "alerts.tradeengine.persist_failed.BTCUSDT",
         {
@@ -228,7 +228,7 @@ async def test_alerts_consumer_drops_invalid_json_gracefully():
     telegram.is_configured = True
     telegram.send = AsyncMock(return_value=True)
 
-    consumer = AlertsConsumer(nats_client=nc, telegram=telegram)
+    consumer = AlertsConsumer(nats_client=nc, telegram=telegram, environment="qa")
     msg = MagicMock()
     msg.subject = "alerts.tradeengine.persist_failed.BTCUSDT"
     msg.data = b"not-json"
@@ -245,7 +245,7 @@ async def test_alerts_consumer_survives_telegram_failure():
     telegram.is_configured = True
     telegram.send = AsyncMock(return_value=False)
 
-    consumer = AlertsConsumer(nats_client=nc, telegram=telegram)
+    consumer = AlertsConsumer(nats_client=nc, telegram=telegram, environment="qa")
     msg = _make_nats_msg(
         "alerts.credentials.expiring.binance",
         {"severity": "warning", "message": "token expiring soon"},
@@ -262,7 +262,7 @@ async def test_alerts_consumer_survives_telegram_exception():
     telegram.is_configured = True
     telegram.send = AsyncMock(side_effect=Exception("network error"))
 
-    consumer = AlertsConsumer(nats_client=nc, telegram=telegram)
+    consumer = AlertsConsumer(nats_client=nc, telegram=telegram, environment="qa")
     msg = _make_nats_msg("alerts.x.y", {"severity": "critical", "message": "boom"})
 
     # TelegramChannel.send catches exceptions internally and returns False,

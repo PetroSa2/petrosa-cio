@@ -236,14 +236,12 @@ def _build_orchestrator():
 @pytest.mark.asyncio
 async def test_orchestrator_skips_llm_personas_on_timeout_storm():
     orch = _build_orchestrator()
-    orch.regime_analyst.classify = AsyncMock()
     orch.strategy_assessor.assess = AsyncMock()
     orch.action_classifier.classify = AsyncMock()
     context = _make_context(gaps=_STORM_GAPS)
 
     result = await orch.run(context)
 
-    orch.regime_analyst.classify.assert_not_awaited()
     orch.strategy_assessor.assess.assert_not_awaited()
     orch.action_classifier.classify.assert_not_awaited()
     assert result.action == ActionType.SKIP

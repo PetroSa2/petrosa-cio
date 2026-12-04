@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import os
 import time
@@ -46,8 +45,6 @@ from cio.models.net_ev import NetEvGate
 from cio.output.translator import resolve_direction_token
 from cio.personas.action_classifier import PROMPT_ID as ACTION_PROMPT_ID
 from cio.personas.action_classifier import ActionClassifier
-from cio.personas.regime_analyst import PROMPT_ID as REGIME_PROMPT_ID
-from cio.personas.regime_analyst import RegimeAnalyst
 from cio.personas.strategy_assessor import PROMPT_ID as STRATEGY_PROMPT_ID
 from cio.personas.strategy_assessor import StrategyAssessor
 
@@ -121,7 +118,6 @@ class Orchestrator:
     ):
         self.client = llm_client or ClientFactory.create()
         self.cache = cache
-        self.regime_analyst = RegimeAnalyst(self.client)
         self.strategy_assessor = StrategyAssessor(self.client)
         self.action_classifier = ActionClassifier(self.client)
         # P1.5-AC5 (#138) — module singleton by default so a default-
@@ -598,20 +594,8 @@ class Orchestrator:
                 await self._record_cold_start(context, _bypass_decision)
                 return _bypass_decision
 
-            # 2. REGIME ANALYSIS + 3. STRATEGY ASSESSMENT (S3-S5)
-            # Check cache first for HOT path (each surface independently).
-            cached_regime_result: RegimeResult | None = None
-            if self.cache:
-                cached_regime = await self.cache.get(f"regime:{context.strategy_id}")
-                if cached_regime:
-                    try:
-                        cached_regime_result = RegimeResult.model_validate_json(
-                            cached_regime
-                        )
-                        logger.debug("Regime cache hit. Using cached result.")
-                    except Exception as e:
-                        logger.warning(f"Failed to validate cached regime: {e}")
-
+            # 2. STRATEGY ASSESSMENT (S3-S5); the regime comes from data-manager (#394).
+            # Check cache first for HOT path.
             cached_strategy_result: StrategyResult | None = None
             if self.cache:
                 cached_strategy = await self.cache.get(
@@ -625,40 +609,6 @@ class Orchestrator:
                         logger.debug("Strategy cache hit. Using cached result.")
                     except Exception as e:
                         logger.warning(f"Failed to validate cached strategy: {e}")
-
-            # #234 AC1 — regime_analyst.classify and strategy_assessor.assess
-            # each take only `context` and do not depend on each other's
-            # output. They were previously run sequentially under the same
-            # NurseEnforcer umbrella timeout; resolve them concurrently via
-            # asyncio.gather instead, so a cold-path audit pays for the
-            # slower of the two LLM calls, not the sum of both. Each
-            # resolver short-circuits to the cached value with no I/O when
-            # available, so a HOT/HOT or HOT/COLD mix still behaves as
-            # before.
-            async def _resolve_regime() -> RegimeResult:
-                if cached_regime_result is not None:
-                    return cached_regime_result
-                logger.info(
-                    "Running Regime Classifier (LLM)...",
-                    extra={"correlation_id": context.correlation_id},
-                )
-                started = time.perf_counter()
-                result = await self.regime_analyst.classify(context)
-                self._observe_llm_call(
-                    "regime",
-                    provider_name,
-                    started,
-                    "fallback"
-                    if is_safe_default(REGIME_PROMPT_ID, result)
-                    else "success",
-                )
-                if self.cache and not is_safe_default(REGIME_PROMPT_ID, result):
-                    await self.cache.set(
-                        f"regime:{context.strategy_id}",
-                        result.model_dump_json(),
-                        ttl=900,
-                    )
-                return result
 
             async def _resolve_strategy() -> StrategyResult:
                 if cached_strategy_result is not None:
@@ -685,19 +635,17 @@ class Orchestrator:
                     )
                 return result
 
+            # The regime is data-manager's (context.regime, read by the context builder); a missing, stale or
+            # low-confidence one is handled by regime_policy (probe size, never an invented regime) (#394).
+            regime = context.regime
             with stage_timing.stage("llm_regime_strategy"):
-                regime, strategy = await asyncio.gather(
-                    _resolve_regime(), _resolve_strategy()
-                )
+                strategy = await _resolve_strategy()
 
-            failed = [
-                prompt_id
-                for prompt_id, result in (
-                    (REGIME_PROMPT_ID, regime),
-                    (STRATEGY_PROMPT_ID, strategy),
-                )
-                if is_safe_default(prompt_id, result)
-            ]
+            failed = (
+                [STRATEGY_PROMPT_ID]
+                if is_safe_default(STRATEGY_PROMPT_ID, strategy)
+                else []
+            )
             if failed:
                 decision = DecisionAssembler.assemble_llm_unavailable(
                     context=context,

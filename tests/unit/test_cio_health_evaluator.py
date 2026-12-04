@@ -49,6 +49,7 @@ def _msg(subject: str, payload: dict) -> SimpleNamespace:
 def evaluator(mock_nats_client):
     return CIOHealthEvaluator(
         nats_client=mock_nats_client,
+        environment="production",
         window=timedelta(seconds=60),
         emit_interval=timedelta(seconds=15),
         stable_ticks_required=1,  # default 1 in tests → no flap delay
@@ -319,6 +320,7 @@ async def test_tick_publishes_on_verdict_subject(evaluator, mock_nats_client):
 async def test_hysteresis_delays_verdict_flip(mock_nats_client):
     ev = CIOHealthEvaluator(
         nats_client=mock_nats_client,
+        environment="production",
         window=timedelta(seconds=60),
         emit_interval=timedelta(seconds=15),
         stable_ticks_required=2,
@@ -379,7 +381,7 @@ async def test_emit_truncates_long_reason_to_200_chars(evaluator, mock_nats_clie
 
 @pytest.mark.asyncio
 async def test_start_subscribes_to_three_subjects(mock_nats_client):
-    ev = CIOHealthEvaluator(nats_client=mock_nats_client)
+    ev = CIOHealthEvaluator(nats_client=mock_nats_client, environment="qa")
     await ev.start()
     subjects = [call.args[0] for call in mock_nats_client.subscribe.call_args_list]
     assert DECISION_AUDIT_PATTERN in subjects

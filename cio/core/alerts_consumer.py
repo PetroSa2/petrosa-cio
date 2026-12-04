@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from prometheus_client import Counter
 
 from cio.core.alerting.telegram_channel import TelegramChannel
+from cio.core.metrics import nats_metrics_callback
 
 if TYPE_CHECKING:
     from nats.aio.client import Client as NATS
@@ -77,16 +78,24 @@ class AlertsConsumer:
     def __init__(
         self,
         nats_client: NATS,
+        environment: str,
         telegram: TelegramChannel | None = None,
+        meter_provider=None,
     ) -> None:
         self._nc = nats_client
+        self._environment = environment
+        self._meter_provider = meter_provider
         self._telegram = telegram if telegram is not None else TelegramChannel()
         self._subscription = None
 
     async def start(self) -> None:
         self._subscription = await self._nc.subscribe(
             ALERTS_SUBJECT_PATTERN,
-            cb=self._handle_message,
+            cb=nats_metrics_callback(
+                self._handle_message,
+                environment=self._environment,
+                meter_provider=self._meter_provider,
+            ),
         )
         if not self._telegram.is_configured:
             logger.warning(

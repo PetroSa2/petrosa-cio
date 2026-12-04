@@ -11,6 +11,8 @@ from opentelemetry.metrics import CallbackOptions, Observation
 meter = metrics.get_meter("cio")
 
 logger = logging.getLogger(__name__)
+NATS_SIZE_BUCKETS = (256, 1024, 4096, 16384, 65536, 262144, 1048576)
+NATS_LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5)
 
 DECISION_LABELS = frozenset({"action", "reason", "outcome"})
 LLM_CALL_LABELS = frozenset({"route", "outcome", "provider"})
@@ -33,6 +35,54 @@ PETROSA_CIO_LLM_LATENCY_SECONDS = meter.create_histogram(
     description="CIO LLM call latency in seconds",
     unit="s",
 )
+
+NATS_MESSAGE_SIZE_BYTES = meter.create_histogram(
+    "petrosa_nats_message_size_bytes",
+    description="NATS message payload size at the CIO listener boundary",
+    unit="By",
+    explicit_bucket_boundaries_advisory=NATS_SIZE_BUCKETS,
+)
+NATS_CONSUMER_LATENCY_SECONDS = meter.create_histogram(
+    "petrosa_nats_consumer_latency_seconds",
+    description="CIO NATS consumer processing latency",
+    unit="s",
+    explicit_bucket_boundaries_advisory=NATS_LATENCY_BUCKETS,
+)
+
+
+def nats_metrics_callback(callback, *, environment, meter_provider=None):
+    metric_meter = (meter_provider or metrics.get_meter_provider()).get_meter("cio")
+    message_size = metric_meter.create_histogram(
+        "petrosa_nats_message_size_bytes",
+        description="NATS message payload size at the CIO listener boundary",
+        unit="By",
+        explicit_bucket_boundaries_advisory=NATS_SIZE_BUCKETS,
+    )
+    consumer_latency = metric_meter.create_histogram(
+        "petrosa_nats_consumer_latency_seconds",
+        description="CIO NATS consumer processing latency",
+        unit="s",
+        explicit_bucket_boundaries_advisory=NATS_LATENCY_BUCKETS,
+    )
+
+    async def wrapped(msg):
+        from time import perf_counter
+
+        labels = {
+            "environment": environment,
+            "service": "petrosa-cio",
+            "nats_subject_family": "qa"
+            if (msg.subject or "").startswith("qa.")
+            else "production",
+        }
+        message_size.record(len(msg.data), labels)
+        started = perf_counter()
+        try:
+            return await callback(msg)
+        finally:
+            consumer_latency.record(perf_counter() - started, labels)
+
+    return wrapped
 
 
 class SummaryLog:

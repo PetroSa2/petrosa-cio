@@ -38,7 +38,7 @@ async def test_heartbeat_publisher_lifecycle():
 async def test_heartbeat_responder_handle_ping():
     """Test that HeartbeatResponder replies to a ping."""
     mock_nc = AsyncMock()
-    responder = HeartbeatResponder(mock_nc)
+    responder = HeartbeatResponder(mock_nc, redis_client=None, environment="qa")
 
     mock_msg = MagicMock()
     mock_msg.reply = "reply_subject"
@@ -61,7 +61,7 @@ async def test_heartbeat_responder_handle_ping():
 async def test_heartbeat_responder_reports_redis_connected():
     mock_nc = AsyncMock()
     mock_redis = AsyncMock()
-    responder = HeartbeatResponder(mock_nc, redis_client=mock_redis)
+    responder = HeartbeatResponder(mock_nc, redis_client=mock_redis, environment="qa")
     mock_msg = MagicMock(reply="reply_subject")
 
     await responder._handle_ping(mock_msg)
@@ -77,7 +77,7 @@ async def test_heartbeat_responder_reports_redis_unavailable():
     mock_nc = AsyncMock()
     mock_redis = AsyncMock()
     mock_redis.ping.side_effect = ConnectionError("redis unavailable")
-    responder = HeartbeatResponder(mock_nc, redis_client=mock_redis)
+    responder = HeartbeatResponder(mock_nc, redis_client=mock_redis, environment="qa")
     mock_msg = MagicMock(reply="reply_subject")
 
     await responder._handle_ping(mock_msg)
@@ -97,7 +97,7 @@ async def test_heartbeat_responder_reports_delayed_redis_as_degraded(monkeypatch
 
     mock_redis.ping.side_effect = delayed_ping
     monkeypatch.setattr("cio.core.heartbeat.REDIS_HEALTHCHECK_TIMEOUT_SECONDS", 0.001)
-    responder = HeartbeatResponder(mock_nc, redis_client=mock_redis)
+    responder = HeartbeatResponder(mock_nc, redis_client=mock_redis, environment="qa")
     mock_msg = MagicMock(reply="reply_subject")
 
     await responder._handle_ping(mock_msg)
@@ -111,7 +111,7 @@ async def test_heartbeat_responder_reports_delayed_redis_as_degraded(monkeypatch
 async def test_heartbeat_responder_start_stop():
     """Test start and stop methods with realistic types."""
     mock_nc = AsyncMock()
-    responder = HeartbeatResponder(mock_nc)
+    responder = HeartbeatResponder(mock_nc, redis_client=None, environment="qa")
 
     # In nats-py, subscribe might return a Subscription object OR an sid (int)
     # We test the object path first
@@ -119,7 +119,12 @@ async def test_heartbeat_responder_start_stop():
     mock_nc.subscribe.return_value = mock_sub
 
     await responder.start("test.subject")
-    mock_nc.subscribe.assert_called_once_with("test.subject", cb=responder._handle_ping)
+    mock_nc.subscribe.assert_called_once()
+    args, kwargs = mock_nc.subscribe.call_args
+    assert args == ("test.subject",)
+    wrapped_callback = kwargs["cb"]
+    assert wrapped_callback is not responder._handle_ping
+    assert wrapped_callback.__name__ == "wrapped"
     assert responder.subscription == mock_sub
 
     await responder.stop()
@@ -131,7 +136,7 @@ async def test_heartbeat_responder_start_stop():
 async def test_heartbeat_responder_stop_with_sid():
     """Test stop method with an integer sid (nats-py behavior)."""
     mock_nc = AsyncMock()
-    responder = HeartbeatResponder(mock_nc)
+    responder = HeartbeatResponder(mock_nc, redis_client=None, environment="qa")
 
     responder.subscription = 123  # Mock sid
 

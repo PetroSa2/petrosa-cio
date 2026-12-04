@@ -148,6 +148,7 @@ async def test_the_close_event_retires_the_position_and_a_repeat_is_harmless():
     await _route(_router(loop), _context("pos-1"), ActionType.EXECUTE)
     consumer = ExecutionEventsConsumer(
         nats_client=MagicMock(),
+        environment="qa",
         portfolio_tracker=AsyncMock(),
         position_review_loop=loop,
     )
@@ -250,6 +251,7 @@ def _event(event_type, position_id, *, strategy_id="iceberg_detector", **extra):
 def _consumer(loop):
     return ExecutionEventsConsumer(
         nats_client=MagicMock(),
+        environment="qa",
         portfolio_tracker=AsyncMock(),
         position_review_loop=loop,
     )

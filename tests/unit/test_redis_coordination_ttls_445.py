@@ -2,7 +2,7 @@
 
 The key families, owners and TTLs are listed in docs/REDIS_KEYS.md. Other families are
 asserted next to their code: cio:auto_resume:lock (test_auto_resume.py), cio:freeze and
-cio:context_healthy_streak (test_context_gate.py), regime:/strategy: (test_orchestrator_persona_concurrency.py),
+cio:context_healthy_streak (test_context_gate.py), strategy: (test_orchestrator_persona_concurrency.py),
 cio:freeze and the validation-error freeze (test_router_rest.py).
 """
 
@@ -52,8 +52,9 @@ def test_redis_key_doc_lists_every_key_family_with_its_ttl():
         "cio:freeze:",
         "1800s",
         "cio:context_healthy_streak:",
-        "regime:",
         "strategy:",
         "900s",
     ):
         assert needle in doc
+    # The regime comes from data-manager (cio#394); the regime: cache family no longer exists.
+    assert "regime:{" not in doc
