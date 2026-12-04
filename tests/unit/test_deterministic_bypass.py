@@ -35,7 +35,6 @@ async def test_orchestrator_deterministic_bypass():
     with patch.dict(os.environ, {"NURSE_USE_LLM_REASONING": "false"}):
         # We need to mock the personas to ensure they are NOT called
         with (
-            patch("cio.core.orchestrator.RegimeAnalyst") as MockRegime,
             patch("cio.core.orchestrator.StrategyAssessor") as MockStrategy,
             patch("cio.core.orchestrator.ActionClassifier") as MockClassifier,
         ):
@@ -96,7 +95,6 @@ async def test_orchestrator_deterministic_bypass():
             await orchestrator.run(context)
 
             # 3. Assertions
-            MockRegime.return_value.classify.assert_not_called()
             MockStrategy.return_value.assess.assert_not_called()
 
             # Classifier should be called with bypass_mode=True

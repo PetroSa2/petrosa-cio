@@ -1024,14 +1024,13 @@ async def _run(mode: str, skip: bool):
     with (
         patch.dict(os.environ, env),
         patch("cio.core.orchestrator.CodeEngine") as engine,
-        patch("cio.core.orchestrator.RegimeAnalyst") as regime,
-        patch("cio.core.orchestrator.StrategyAssessor"),
+        patch("cio.core.orchestrator.StrategyAssessor") as strategy,
         patch("cio.core.orchestrator.ActionClassifier"),
     ):
         engine.run.return_value = _code_result(skip)
-        regime.return_value.classify = AsyncMock(side_effect=RuntimeError("stop here"))
+        strategy.return_value.assess = AsyncMock(side_effect=RuntimeError("stop here"))
         decision = await Orchestrator().run(_context())
-        return decision, regime.return_value.classify
+        return decision, strategy.return_value.assess
 
 
 @pytest.mark.asyncio
