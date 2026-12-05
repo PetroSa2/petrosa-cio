@@ -1,5 +1,6 @@
 """Drawdown steps at z sigma: reduce and halt new entries (petrosa-cio#298, rule 5)."""
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -762,3 +763,30 @@ def test_log_only_mode_does_not_block_an_unknown_drawdown(monkeypatch):
 def test_a_known_zero_drawdown_does_not_block():
     result = CodeEngine.run(_context(drawdown=_dd(0.0), inputs=_inputs()))
     assert not (result.block_reason or "").startswith("drawdown_")
+
+
+def test_a_fresh_halt_with_an_old_peak_holds_a_full_cooling_period():
+    # #450: the cooling clock starts at the first halt decision, not at peak_at
+    inputs = _inputs().model_copy(update={"daily_sigma_horizon_days": 1.0})
+    t = 1_800_000_000.0
+    peak = datetime.fromtimestamp(t - 31 * 86400, tz=UTC).isoformat()
+    first = evaluate_drawdown(_dd(0.05, peak_at=peak), inputs, now=t)
+    assert (first.action, first.reason) == ("halt", "drawdown_halt")
+    assert first.halt_started_at == t
+    cooling = first.cooling_period_seconds
+    held = evaluate_drawdown(_dd(0.05, peak_at=peak), inputs, now=t + cooling - 1)
+    assert held.action == "halt"
+    resumed = evaluate_drawdown(_dd(0.05, peak_at=peak), inputs, now=t + cooling)
+    assert resumed.lifecycle_event == "resume"
+
+
+def test_a_persisted_start_is_unchanged_by_an_old_peak():
+    inputs = _inputs().model_copy(update={"daily_sigma_horizon_days": 1.0})
+    t = 1_800_000_000.0
+    peak = datetime.fromtimestamp(t - 31 * 86400, tz=UTC).isoformat()
+    persisted = _dd(0.05, peak_at=peak).model_copy(
+        update={"halt_started_at": t - 86400}
+    )
+    reset_drawdown_lifecycle()
+    result = evaluate_drawdown(persisted, inputs, now=t)
+    assert result.lifecycle_event == "resume"
