@@ -3,6 +3,7 @@ import logging
 import os
 import time
 
+from cio.clients.llm_client import set_audit_deadline
 from cio.core.alerting.manager import AlertManager
 from cio.core.orchestrator import Orchestrator
 from cio.models import (
@@ -69,6 +70,11 @@ class NurseEnforcer:
     def __init__(self, orchestrator: Orchestrator):
         self.orchestrator = orchestrator
 
+    async def _run_within_budget(self, context: TriggerContext) -> DecisionResult:
+        # Set inside the task wait_for creates, so it ends with the decision (#432).
+        set_audit_deadline(AUDIT_TIMEOUT_SECONDS)
+        return await self.orchestrator.run(context)
+
     async def audit(self, context: TriggerContext) -> DecisionResult:
         """
         Executes the reasoning loop via Orchestrator with a timeout guard.
@@ -90,7 +96,7 @@ class NurseEnforcer:
             # AC 1: Wrap in a timeout guard
             # AC 2: Return standardized RETRY_SAFE on timeout
             decision = await asyncio.wait_for(
-                self.orchestrator.run(context), timeout=AUDIT_TIMEOUT_SECONDS
+                self._run_within_budget(context), timeout=AUDIT_TIMEOUT_SECONDS
             )
 
             # Record final latency
