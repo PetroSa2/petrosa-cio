@@ -293,6 +293,20 @@ def _classify_transport_error(
     return "unavailable"
 
 
+def _is_gateway_throttle(exc: BaseException) -> bool:
+    """True for the gateway's account-throttled answers: any 429, or a 503 whose
+    body error is account_throttled. Other 503 codes (queue_full, ...) are not."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 429:
+        return True
+    if status_code != 503:
+        return False
+    parts = [str(exc), str(getattr(exc, "body", "") or "")]
+    response = getattr(exc, "response", None)
+    parts.append(str(getattr(response, "text", "") or ""))
+    return any("account_throttled" in part for part in parts)
+
+
 def _record_llm_call(route: str, outcome: str) -> None:
     try:
         from cio.core.metrics import LLM_CALLS
@@ -1184,6 +1198,30 @@ class LiteLLMClient(CIO_LLM_Client):
             )
 
         except Exception as primary_error:
+            # Gateway throttle (#393): the fallback shares the throttled account, so
+            # fail deterministically. The breaker counts it as one failure, as today.
+            if _via_gateway() and _is_gateway_throttle(primary_error):
+                self._record_failure()
+                _record_llm_call("primary", "account_throttled")
+                logger.warning(
+                    "Gateway account throttled; fallback skipped "
+                    f"prompt_id={prompt_id} "
+                    f"primary_error={_transport_error_summary(primary_error)}",
+                    extra={"prompt_id": prompt_id, "route_class": "throttled"},
+                )
+                return RawLLMResponse(
+                    prompt_id=prompt_id,
+                    content="",
+                    error=(
+                        f"Primary: {_transport_error_summary(primary_error)} | "
+                        "Fallback skipped: account_throttled"
+                    ),
+                    model=fallback_model,
+                    input_tokens=0,
+                    output_tokens=0,
+                    latency_ms=int((time.perf_counter() - start_time) * 1000),
+                    timestamp=datetime.now(UTC),
+                )
             # 3. Fallback Attempt
             if not has_distinct_fallback:
                 self._record_failure()
