@@ -6,6 +6,7 @@ import os
 import time
 from abc import ABC, abstractmethod
 from collections import deque
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -55,6 +56,40 @@ def _via_gateway() -> bool:
     return os.environ.get("LLM_VIA_GATEWAY", "false").strip().lower() == "true"
 
 
+# petrosa-cio#432: the decision's audit deadline (a ``time.monotonic()`` instant), set by
+# NurseEnforcer for the task that runs the decision. Every call's timeout is clipped to the time
+# left, so no leg (overload retry, schema-fallback) can outlive the audit umbrella. Unset outside
+# an audit (tests, tools): the fixed timeouts apply unchanged.
+AUDIT_DEADLINE: ContextVar[float | None] = ContextVar(
+    "cio_audit_deadline", default=None
+)
+# A call given less than this is skipped: it would time out before a provider can answer.
+LLM_MIN_CALL_SECONDS = 1.0
+
+
+class LLMBudgetExhausted(Exception):
+    """No time is left in the decision's audit budget for this LLM call."""
+
+
+def set_audit_deadline(seconds: float) -> None:
+    AUDIT_DEADLINE.set(time.monotonic() + seconds)
+
+
+def _budgeted_timeout(own: float, *, leg: str, reserve: float = 0.0) -> float:
+    """min(own, time left - reserve); raises ``LLMBudgetExhausted`` when that is below the minimum."""
+    deadline = AUDIT_DEADLINE.get()
+    if deadline is None:
+        return own
+    left = deadline - time.monotonic()
+    timeout = min(own, left - reserve)
+    if timeout < LLM_MIN_CALL_SECONDS:
+        logger.warning(
+            f"LLM_BUDGET_SKIP leg={leg} reason=audit_budget_exhausted left_s={left:.2f}"
+        )
+        raise LLMBudgetExhausted(f"{leg}: {left:.2f}s left in the audit budget")
+    return timeout
+
+
 async def _acompletion_with_timeout(
     litellm_module: Any, *, call_timeout: float | None = None, **kwargs: Any
 ) -> Any:
@@ -95,9 +130,9 @@ def _primary_timeout_max_seconds() -> float:
     stages, below NurseEnforcer's audit timeout. Solved for the primary timeout with the larger of
     the duplicate-route and configured with-fallback attempts.
 
-    Not covered (they exceed the per-stage budget already at the fixed timeout): the fallback's
-    overload retry and the schema-fallback leg. A deadline handed into ``complete()`` is the
-    real bound for those (follow-up ticket).
+    Not covered here (they exceed the per-stage budget already at the fixed timeout): the
+    fallback's overload retry and the schema-fallback leg. The audit deadline (#432,
+    ``AUDIT_DEADLINE``) bounds those: each call's timeout is clipped to the time left.
     """
     try:
         # Late imports: both modules import this one.
@@ -180,15 +215,26 @@ FALLBACK_OVERLOAD_RETRY_DELAY_SECONDS = 0.5
 async def _fallback_completion_with_timeout(litellm_module: Any, **kwargs: Any) -> Any:
     from litellm.exceptions import RateLimitError, ServiceUnavailableError
 
+    leg = kwargs.pop("leg", "fallback")
     try:
-        return await _acompletion_with_timeout(litellm_module, **kwargs)
+        return await _acompletion_with_timeout(
+            litellm_module,
+            call_timeout=_budgeted_timeout(LLM_CALL_TIMEOUT_SECONDS, leg=leg),
+            **kwargs,
+        )
     except (ServiceUnavailableError, RateLimitError) as exc:
         logger.warning(
             "LLM fallback overloaded; retrying once "
             f"error={_transport_error_summary(exc)}"
         )
         await asyncio.sleep(FALLBACK_OVERLOAD_RETRY_DELAY_SECONDS)
-        return await _acompletion_with_timeout(litellm_module, **kwargs)
+        return await _acompletion_with_timeout(
+            litellm_module,
+            call_timeout=_budgeted_timeout(
+                LLM_CALL_TIMEOUT_SECONDS, leg=f"{leg}_overload_retry"
+            ),
+            **kwargs,
+        )
 
 
 def _transient_llm_exceptions() -> tuple[type[BaseException], ...]:
@@ -1103,7 +1149,14 @@ class LiteLLMClient(CIO_LLM_Client):
                 ),
             ):
                 with attempt:
-                    primary_timeout = PRIMARY_TIMEOUT.current(prompt_id)
+                    primary_timeout = _budgeted_timeout(
+                        PRIMARY_TIMEOUT.current(prompt_id),
+                        leg="primary",
+                        # One fallback call stays reserved, as the invariant assumes.
+                        reserve=LLM_CALL_TIMEOUT_SECONDS
+                        if has_distinct_fallback
+                        else 0.0,
+                    )
                     call_started = time.perf_counter()
                     response = await _acompletion_with_timeout(
                         litellm,
@@ -1254,6 +1307,7 @@ class LiteLLMClient(CIO_LLM_Client):
             start_time = time.perf_counter()
             response = await _fallback_completion_with_timeout(
                 litellm,
+                leg="schema_fallback",
                 model=routing_fallback,
                 api_base=fallback_api_base,
                 messages=[
