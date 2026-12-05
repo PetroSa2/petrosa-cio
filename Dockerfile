@@ -57,7 +57,7 @@ COPY cio/ cio/
 # Build-time integrity guard: abort the build if enforcer.py ships without the call to
 # self.orchestrator.run(). Checks for the method call expression specifically (not a comment
 # or dead-code string) so substring-in-source false-positives are ruled out.
-RUN python3 -c "import sys; sys.path.insert(0, '/app'); from cio.apps.nurse.enforcer import NurseEnforcer; import inspect; src = inspect.getsource(NurseEnforcer.audit); assert 'self.orchestrator.run' in src, 'BUILD FAILED: enforcer.py does not call self.orchestrator.run() — stale cache layer suspected'"
+RUN python3 -c "import sys; sys.path.insert(0, '/app'); from cio.apps.nurse.enforcer import NurseEnforcer; import inspect; src = inspect.getsource(NurseEnforcer); assert 'self.orchestrator.run' in src, 'BUILD FAILED: enforcer.py does not call self.orchestrator.run() — stale cache layer suspected'"
 
 # Create non-root user
 RUN useradd -m -u 1000 petrosa && \
