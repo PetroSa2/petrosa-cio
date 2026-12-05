@@ -250,10 +250,9 @@ def evaluate_drawdown(
         elif _HALT_LIFECYCLE.resumed_drawdown is not None:
             decision.halt_started_at = _HALT_LIFECYCLE.started_at
             decision.resumed_drawdown = _HALT_LIFECYCLE.resumed_drawdown
-            decision.resume_threshold = _HALT_LIFECYCLE.resume_threshold
-            if decision.sigma is not None and drawdown.from_peak >= (
-                _HALT_LIFECYCLE.resume_threshold or float("inf")
-            ):
+            # Re-halt at the same halt threshold as a fresh halt (#451). An old persisted
+            # resume_threshold is read but ignored.
+            if drawdown.from_peak >= decision.halt_threshold:
                 _HALT_LIFECYCLE = _HaltLifecycle(
                     lifecycle_key,
                     current_time,
@@ -261,7 +260,6 @@ def evaluate_drawdown(
                 )
                 decision.halt_started_at = current_time
                 decision.resumed_drawdown = None
-                decision.resume_threshold = None
                 decision.action, decision.reason = "halt", "drawdown_rehalt"
                 decision.lifecycle_event = "rehalt"
                 return decision
@@ -274,10 +272,6 @@ def evaluate_drawdown(
             current_time - _HALT_LIFECYCLE.started_at >= decision.cooling_period_seconds
         ):
             _HALT_LIFECYCLE.resumed_drawdown = drawdown.from_peak
-            _HALT_LIFECYCLE.resume_threshold = drawdown.from_peak + (
-                decision.sigma or decision.halt_threshold / decision.z_halt
-            )
-            decision.resume_threshold = _HALT_LIFECYCLE.resume_threshold
             decision.halt_started_at = _HALT_LIFECYCLE.started_at
             decision.resumed_drawdown = _HALT_LIFECYCLE.resumed_drawdown
             decision.action, decision.reason = "reduce", "drawdown_resume"

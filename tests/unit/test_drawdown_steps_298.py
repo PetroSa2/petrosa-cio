@@ -280,20 +280,29 @@ def test_closes_and_reduce_only_orders_pass_during_a_halt(payload):
     assert result.drawdown.action == "halt"  # still recorded
 
 
-def test_halt_cools_then_resumes_at_reduced_size_and_rehalts_one_sigma_later():
+def test_halt_cools_then_resumes_at_reduced_size_and_rehalts_at_the_halt_threshold():
     inputs = _inputs()
     inputs = inputs.model_copy(
         update={"daily_sigma_horizon_days": 0.5, "equity_window_days": 30}
     )
     halted = evaluate_drawdown(_dd(0.05, peak_at="peak"), inputs, now=0.0)
     assert halted.action == "halt" and halted.lifecycle_event == "halt"
-    resumed = evaluate_drawdown(_dd(0.05, peak_at="peak"), inputs, now=43200.0)
+    resumed = evaluate_drawdown(_dd(0.01, peak_at="peak"), inputs, now=43200.0)
     assert resumed.action == "reduce" and resumed.lifecycle_event == "resume"
-    assert resumed.resume_threshold == pytest.approx(0.05 + resumed.sigma)
-    resumed_context = _context(drawdown=_dd(0.05, peak_at="peak"), inputs=inputs)
-    resumed_context.drawdown_state = _dd(resumed.resume_threshold, peak_at="peak")
-    rehalted = evaluate_drawdown(resumed_context.drawdown_state, inputs, now=43201.0)
-    assert rehalted.action == "halt" and rehalted.lifecycle_event == "rehalt"
+    assert resumed.resume_threshold is None
+    assert resumed.resumed_drawdown == pytest.approx(0.01)
+    # D + 1 sigma is still below the halt threshold: no re-halt
+    one_sigma = evaluate_drawdown(
+        _dd(0.01 + resumed.sigma, peak_at="peak"), inputs, now=43201.0
+    )
+    assert one_sigma.reason in {"within_steps_resumed", "drawdown_reduce_resumed"}
+    assert one_sigma.lifecycle_event is None
+    assert 0.01 + resumed.sigma < resumed.halt_threshold
+    rehalted = evaluate_drawdown(
+        _dd(resumed.halt_threshold, peak_at="peak"), inputs, now=43202.0
+    )
+    assert rehalted.action == "halt" and rehalted.reason == "drawdown_rehalt"
+    assert rehalted.lifecycle_event == "rehalt"
 
 
 def test_cooling_resume_reduces_new_entry_but_close_stays_unblocked():
@@ -335,20 +344,29 @@ def test_cooling_uses_daily_sigma_horizon_not_equity_lookback():
 def test_persisted_lifecycle_survives_process_reset():
     inputs = _inputs()
     persisted = _dd(
-        0.05,
+        0.03,
         peak_at="peak",
     ).model_copy(
         update={
             "halt_started_at": 0.0,
-            "resumed_drawdown": 0.05,
-            "resume_threshold": 0.05 + 0.01134,
+            "resumed_drawdown": 0.01,
+            # an old record: ignored, the halt threshold decides
+            "resume_threshold": 0.02,
         }
     )
     reset_drawdown_lifecycle()
     decision = evaluate_drawdown(persisted, inputs, now=100.0)
-    assert decision.resumed_drawdown == pytest.approx(0.05)
-    assert decision.resume_threshold == pytest.approx(0.06134)
+    assert decision.resumed_drawdown == pytest.approx(0.01)
+    assert decision.resume_threshold is None
+    assert decision.reason == "drawdown_reduce_resumed"
     assert decision.action == "reduce"
+    reset_drawdown_lifecycle()
+    rehalt = evaluate_drawdown(
+        persisted.model_copy(update={"from_peak": decision.halt_threshold}),
+        inputs,
+        now=101.0,
+    )
+    assert rehalt.reason == "drawdown_rehalt"
 
 
 def test_a_reduce_halves_the_size_of_new_entries_but_never_below_the_probe():
