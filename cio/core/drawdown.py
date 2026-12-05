@@ -23,7 +23,6 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from cio.models.net_ev import DrawdownDecision, DrawdownState, RiskInputs
@@ -92,13 +91,6 @@ def _lifecycle_start(
 ) -> float:
     if drawdown.halt_started_at is not None:
         return drawdown.halt_started_at
-    if drawdown.peak_at:
-        try:
-            return datetime.fromisoformat(
-                drawdown.peak_at.replace("Z", "+00:00")
-            ).timestamp()
-        except ValueError:
-            pass
     fallbacks.append("cooling_start_process_fallback")
     return current_time
 
