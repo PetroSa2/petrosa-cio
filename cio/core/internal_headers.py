@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 _TOKEN_ENV = "PETROSA_INTERNAL_TOKEN"
 _DM_SERVICE_NAME_ENV = "DM_SERVICE_NAME"
 _DM_SERVICE_TOKEN_ENV = "DM_SERVICE_TOKEN"
-_DEFAULT_DM_SERVICE_NAME = "petrosa-cio"
+_DEFAULT_DM_SERVICE_NAME = "cio"
 _warned_missing_token = False
 _warned_missing_dm_token = False
 
