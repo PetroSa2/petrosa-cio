@@ -8,7 +8,7 @@ from typing import Any
 from nats.aio.client import Client as NATS
 from nats.aio.msg import Msg
 
-from cio.core.metrics import nats_metrics_callback
+from cio.core.metrics import nats_metrics_callback, observe_redis_operation
 
 logger = logging.getLogger(__name__)
 REDIS_HEALTHCHECK_TIMEOUT_SECONDS = float(
@@ -75,9 +75,10 @@ class HeartbeatResponder:
         redis_healthy = True
         if self.redis is not None:
             try:
-                await asyncio.wait_for(
-                    self.redis.ping(), timeout=REDIS_HEALTHCHECK_TIMEOUT_SECONDS
-                )
+                with observe_redis_operation("ping"):
+                    await asyncio.wait_for(
+                        self.redis.ping(), timeout=REDIS_HEALTHCHECK_TIMEOUT_SECONDS
+                    )
             except Exception as exc:
                 redis_healthy = False
                 logger.warning("Heartbeat Redis check failed: %s", type(exc).__name__)

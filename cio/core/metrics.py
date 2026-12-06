@@ -1,8 +1,10 @@
 import json
 import logging
+import os
 import statistics
 import time
 from collections import Counter
+from contextlib import contextmanager
 from threading import Lock
 
 from opentelemetry import metrics
@@ -48,6 +50,63 @@ NATS_CONSUMER_LATENCY_SECONDS = meter.create_histogram(
     unit="s",
     explicit_bucket_boundaries_advisory=NATS_LATENCY_BUCKETS,
 )
+
+# Redis call latency (petrosa-cio#458). Labels are bounded: a fixed operation family and the deployment tier.
+# Never a key, value, key pattern or database name.
+REDIS_LATENCY_BUCKETS = (
+    0.0005,
+    0.001,
+    0.0025,
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1,
+    2.5,
+)
+REDIS_OPERATION_FAMILIES = frozenset({"read", "write", "delete", "expire", "other"})
+_REDIS_OPERATION_FAMILY = {
+    "get": "read",
+    "set": "write",
+    "delete": "delete",
+    "expire": "expire",
+}
+PETROSA_CIO_REDIS_OPERATION_NAME = "petrosa_cio_redis_operation_seconds"
+PETROSA_CIO_REDIS_OPERATION_SECONDS = meter.create_histogram(
+    PETROSA_CIO_REDIS_OPERATION_NAME,
+    description="CIO Redis call latency by operation family",
+    unit="s",
+    explicit_bucket_boundaries_advisory=REDIS_LATENCY_BUCKETS,
+)
+
+
+def redis_operation_family(operation: str) -> str:
+    return _REDIS_OPERATION_FAMILY.get(operation, "other")
+
+
+@contextmanager
+def observe_redis_operation(operation: str):
+    """Time one Redis call. Metrics never change the call's result or raise."""
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        try:
+            environment = os.getenv("DEPLOYMENT_TIER")
+            PETROSA_CIO_REDIS_OPERATION_SECONDS.record(
+                time.perf_counter() - started,
+                {
+                    "operation_family": redis_operation_family(operation),
+                    "environment": environment
+                    if environment in {"qa", "production"}
+                    else "unknown",
+                },
+            )
+        except Exception:  # pragma: no cover - telemetry must not affect Redis callers
+            logger.debug("redis latency metric failed", exc_info=True)
 
 
 def nats_metrics_callback(callback, *, environment, meter_provider=None):

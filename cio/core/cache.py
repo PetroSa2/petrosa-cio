@@ -2,6 +2,8 @@ import logging
 
 from redis.asyncio import Redis
 
+from cio.core.metrics import observe_redis_operation
+
 logger = logging.getLogger(__name__)
 
 
@@ -24,7 +26,8 @@ class AsyncRedisCache:
     async def get(self, key: str) -> str | None:
         """Retrieves a value from the cache."""
         try:
-            value = await self.redis.get(key)
+            with observe_redis_operation("get"):
+                value = await self.redis.get(key)
             if value:
                 return value.decode("utf-8")
             return None
@@ -39,7 +42,8 @@ class AsyncRedisCache:
         (fail open). Gates use this read and decide themselves what an unreachable Redis means.
         """
         try:
-            value = await self.redis.get(key)
+            with observe_redis_operation("get"):
+                value = await self.redis.get(key)
         except Exception as e:
             raise CacheUnavailable(f"{type(e).__name__}: {e}") from e
         if value:
@@ -49,7 +53,8 @@ class AsyncRedisCache:
     async def set(self, key: str, value: str, ttl: int = 900):
         """Stores a value in the cache with a TTL (default 15 mins)."""
         try:
-            await self.redis.set(key, value, ex=ttl)
+            with observe_redis_operation("set"):
+                await self.redis.set(key, value, ex=ttl)
         except Exception as e:
             logger.error(f"Redis set error for key {key}: {e}")
 
@@ -58,13 +63,15 @@ class AsyncRedisCache:
         needs to clear a stale freeze/streak marker immediately rather
         than waiting out its TTL)."""
         try:
-            await self.redis.delete(key)
+            with observe_redis_operation("delete"):
+                await self.redis.delete(key)
         except Exception as e:
             logger.error(f"Redis delete error for key {key}: {e}")
 
     async def set_if_absent(self, key: str, value: str, ttl: int) -> bool:
         try:
-            result = await self.redis.set(key, value, ex=ttl, nx=True)
+            with observe_redis_operation("set"):
+                result = await self.redis.set(key, value, ex=ttl, nx=True)
             return bool(result)
         except Exception as e:
             logger.error(f"Redis set_if_absent error for key {key}: {e}")
