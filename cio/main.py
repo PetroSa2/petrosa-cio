@@ -46,6 +46,7 @@ from cio.core.lifecycle import StrategyLifecycleStore
 from cio.core.listener import NATSListener, deployment_environment
 from cio.core.log_redaction import install_log_redaction, redact_url
 from cio.core.loop_watchdog import LoopWatchdog
+from cio.core.metrics import observe_redis_operation
 from cio.core.orchestrator import Orchestrator
 from cio.core.position_review_loop import (
     DEFAULT_REEVAL_INTERVAL_SECONDS,
@@ -163,9 +164,10 @@ async def _connect_redis(redis_url: str):
 
     redis_client = redis_asyncio.from_url(redis_url, **_redis_client_kwargs())
     try:
-        await asyncio.wait_for(
-            redis_client.ping(), timeout=REDIS_STARTUP_TIMEOUT_SECONDS
-        )
+        with observe_redis_operation("ping"):
+            await asyncio.wait_for(
+                redis_client.ping(), timeout=REDIS_STARTUP_TIMEOUT_SECONDS
+            )
     except Exception as exc:
         await redis_client.close()
         logger.error(
