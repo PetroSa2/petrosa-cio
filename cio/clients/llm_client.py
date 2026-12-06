@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 from tenacity import (
     AsyncRetrying,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_random_exponential,
 )
@@ -237,6 +237,8 @@ async def _fallback_completion_with_timeout(litellm_module: Any, **kwargs: Any) 
             **kwargs,
         )
     except (ServiceUnavailableError, RateLimitError) as exc:
+        if _is_gateway_deadline_refusal(exc):
+            raise
         logger.warning(
             "LLM fallback overloaded; retrying once "
             f"error={_transport_error_summary(exc)}"
@@ -299,6 +301,8 @@ def _classify_transport_error(
         return "missing_endpoint"
     if isinstance(exc, asyncio.TimeoutError | TimeoutError):
         return "timeout"
+    if _is_gateway_deadline_refusal(exc):
+        return "timeout"
     name = type(exc).__name__.lower()
     if status_code in {429, 500, 502, 503, 504} or any(
         marker in name for marker in ("ratelimit", "serviceunavailable", "badgateway")
@@ -307,18 +311,32 @@ def _classify_transport_error(
     return "unavailable"
 
 
-def _is_gateway_throttle(exc: BaseException) -> bool:
-    """True for the gateway's account-throttled answers: any 429, or a 503 whose
-    body error is account_throttled. Other 503 codes (queue_full, ...) are not."""
-    status_code = getattr(exc, "status_code", None)
-    if status_code == 429:
-        return True
-    if status_code != 503:
+def _gateway_503_has(exc: BaseException, code: str) -> bool:
+    if getattr(exc, "status_code", None) != 503:
         return False
     parts = [str(exc), str(getattr(exc, "body", "") or "")]
     response = getattr(exc, "response", None)
     parts.append(str(getattr(response, "text", "") or ""))
-    return any("account_throttled" in part for part in parts)
+    return any(code in part for part in parts)
+
+
+def _is_gateway_throttle(exc: BaseException) -> bool:
+    """True for the gateway's account-throttled answers: any 429, or a 503 whose
+    body error is account_throttled. Other 503 codes (queue_full, ...) are not."""
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    return _gateway_503_has(exc, "account_throttled")
+
+
+def _is_gateway_deadline_refusal(exc: BaseException) -> bool:
+    """True for a gateway 503 that says the call's deadline has passed (#439).
+
+    Only meaningful in gateway mode. It is a timeout, and is never retried here: a
+    retry would spend the provider slot the deadline header exists to save.
+    """
+    return _via_gateway() and any(
+        _gateway_503_has(exc, code) for code in ("deadline_unmeetable", "queue_expired")
+    )
 
 
 def _record_llm_call(route: str, outcome: str) -> None:
@@ -1160,7 +1178,10 @@ class LiteLLMClient(CIO_LLM_Client):
         # actively fighting — that fail-safe design.
         try:
             async for attempt in AsyncRetrying(
-                retry=retry_if_exception_type(transient_exceptions),
+                retry=retry_if_exception(
+                    lambda exc: isinstance(exc, transient_exceptions)
+                    and not _is_gateway_deadline_refusal(exc)
+                ),
                 wait=wait_random_exponential(
                     multiplier=1, max=LLM_RETRY_MAX_BACKOFF_SECONDS
                 ),
