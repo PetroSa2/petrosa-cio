@@ -145,3 +145,8 @@ def test_every_dockerfile_copy_input_still_starts_the_workflow() -> None:
         assert _push_starts_workflow([probe]), src
     for path in ("Dockerfile", "requirements.txt", "pyproject.toml", "VERSION"):
         assert _push_starts_workflow([path]), path
+
+
+def test_gh_glob_single_star_stops_at_slash() -> None:
+    assert _gh_glob("*.md").match("README.md")
+    assert not _gh_glob("*.md").match("docs/README.md")
