@@ -3,7 +3,7 @@ import logging
 import os
 import time
 
-from cio.clients.llm_client import set_audit_deadline
+from cio.clients.llm_client import DECISION_ID, set_audit_deadline
 from cio.core.alerting.manager import AlertManager
 from cio.core.orchestrator import Orchestrator
 from cio.models import (
@@ -73,6 +73,7 @@ class NurseEnforcer:
     async def _run_within_budget(self, context: TriggerContext) -> DecisionResult:
         # Set inside the task wait_for creates, so it ends with the decision (#432).
         set_audit_deadline(AUDIT_TIMEOUT_SECONDS)
+        DECISION_ID.set(getattr(context, "decision_id", None))
         return await self.orchestrator.run(context)
 
     async def audit(self, context: TriggerContext) -> DecisionResult:

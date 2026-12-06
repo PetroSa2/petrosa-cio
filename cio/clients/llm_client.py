@@ -52,6 +52,12 @@ CIRCUIT_BREAKER_COOLDOWN_SECONDS = 60
 GATEWAY_DEADLINE_HEADER = "x-petrosa-deadline-ms"
 
 
+# petrosa-cio#393: the decision the running LLM calls belong to. The gateway copies a body
+# `metadata.decision_id` into its call record, and data-manager groups usage by it. Set by
+# NurseEnforcer in the task that runs the decision; unset outside a decision, so no field is sent.
+DECISION_ID: ContextVar[str | None] = ContextVar("cio_decision_id", default=None)
+
+
 def _via_gateway() -> bool:
     return os.environ.get("LLM_VIA_GATEWAY", "false").strip().lower() == "true"
 
@@ -98,6 +104,14 @@ async def _acompletion_with_timeout(
         headers = dict(kwargs.pop("extra_headers", None) or {})
         headers[GATEWAY_DEADLINE_HEADER] = str(max(1, int(timeout * 1000)))
         kwargs["extra_headers"] = headers
+        decision_id = DECISION_ID.get()
+        if decision_id:
+            extra_body = dict(kwargs.get("extra_body") or {})
+            extra_body["metadata"] = {
+                **(extra_body.get("metadata") or {}),
+                "decision_id": decision_id,
+            }
+            kwargs["extra_body"] = extra_body
         # The SDK would resend the same deadline after part of it is spent; CIO's own retry and
         # fallback legs re-enter this wrapper with a fresh budget instead.
         kwargs.setdefault("max_retries", 0)
