@@ -506,3 +506,22 @@ async def test_nats_closed_cb_does_not_double_schedule_reconnect():
     )
     await first_task
     assert mock_nc.connect.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_connect_redis_times_startup_ping_as_other_family(monkeypatch):
+    mock_redis = AsyncMock()
+    monkeypatch.setattr("redis.asyncio.from_url", MagicMock(return_value=mock_redis))
+    histogram = MagicMock()
+    monkeypatch.setattr(
+        "cio.core.metrics.PETROSA_CIO_REDIS_OPERATION_SECONDS", histogram
+    )
+    monkeypatch.setenv("DEPLOYMENT_TIER", "qa")
+
+    await _connect_redis("redis://redis:6379")
+
+    histogram.record.assert_called_once()
+    assert histogram.record.call_args.args[1] == {
+        "operation_family": "other",
+        "environment": "qa",
+    }
