@@ -43,7 +43,7 @@ def test_internal_headers_omits_missing_token_and_warns_once(monkeypatch, caplog
 
     assert headers == {
         "X-Petrosa-Issuer": "CIO",
-        "X-Petrosa-Service": "petrosa-cio",
+        "X-Petrosa-Service": "cio",
     }
     assert caplog.text.count("PETROSA_INTERNAL_TOKEN is not set") == 1
     assert caplog.text.count("DM_SERVICE_TOKEN is not set") == 1
