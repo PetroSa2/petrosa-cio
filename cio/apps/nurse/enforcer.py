@@ -73,7 +73,7 @@ class NurseEnforcer:
     async def _run_within_budget(self, context: TriggerContext) -> DecisionResult:
         # Set inside the task wait_for creates, so it ends with the decision (#432).
         set_audit_deadline(AUDIT_TIMEOUT_SECONDS)
-        DECISION_ID.set(context.decision_id)
+        DECISION_ID.set(getattr(context, "decision_id", None))
         return await self.orchestrator.run(context)
 
     async def audit(self, context: TriggerContext) -> DecisionResult:
