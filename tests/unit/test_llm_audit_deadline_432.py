@@ -160,7 +160,14 @@ async def test_enforcer_sets_the_deadline_inside_the_decision(monkeypatch):
 
     await enforcer_module.NurseEnforcer(Orchestrator()).audit(
         type(
-            "C", (), {"correlation_id": "c", "strategy_id": "s", "trigger_payload": {}}
+            "C",
+            (),
+            {
+                "correlation_id": "c",
+                "strategy_id": "s",
+                "trigger_payload": {},
+                "decision_id": "d",
+            },
         )()
     )
 
