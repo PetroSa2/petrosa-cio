@@ -40,7 +40,7 @@ system_prompt: |
     "param_change": {
       "param": "string",
       "direction": "increase|decrease",
-      "reason": "string"
+      "reason": "string (max 80 chars)"
     } | null,
     "thought_trace": "string (max 120 chars)"
   }

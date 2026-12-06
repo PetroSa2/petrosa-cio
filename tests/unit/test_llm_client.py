@@ -1872,3 +1872,44 @@ async def test_primary_failure_warning_names_the_error_in_its_text(monkeypatch, 
         r.getMessage() for r in caplog.records if "Primary LLM failed" in r.getMessage()
     )
     assert "error_class=timeout" in line
+
+
+def test_recovery_clamps_overlong_nested_param_change_reason():
+    """#464: an over-long param_change.reason is truncated, not rejected."""
+    from cio.models import StrategyResult
+
+    content = json.dumps(
+        {
+            "health": "degraded",
+            "regime_fit": "poor",
+            "activation_recommendation": "reduce",
+            "param_change": {
+                "param": "consecutive_losses",
+                "direction": "increase",
+                "reason": "x" * 300,
+            },
+            "thought_trace": "ok",
+        }
+    )
+    result = llm_client_module._recover_validated_response(content, StrategyResult)
+
+    assert result is not None
+    assert result.param_change.reason == "x" * 80
+    assert result.param_change.param == "consecutive_losses"
+
+
+def test_nested_clamp_keeps_invalid_enum_rejected():
+    from cio.models import StrategyResult
+
+    content = json.dumps(
+        {
+            "health": "degraded",
+            "regime_fit": "poor",
+            "activation_recommendation": "reduce",
+            "param_change": {"param": "p", "direction": "sideways", "reason": "y" * 99},
+            "thought_trace": "ok",
+        }
+    )
+    assert (
+        llm_client_module._recover_validated_response(content, StrategyResult) is None
+    )

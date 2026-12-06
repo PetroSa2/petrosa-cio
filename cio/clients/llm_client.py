@@ -551,6 +551,14 @@ def _extract_balanced_json(text: str) -> str | None:
     return None
 
 
+def _nested_model(annotation: Any) -> type[BaseModel] | None:
+    """Return the BaseModel in ``Model`` or ``Model | None``, else ``None``."""
+    for candidate in (annotation, *getattr(annotation, "__args__", ())):
+        if isinstance(candidate, type) and issubclass(candidate, BaseModel):
+            return candidate
+    return None
+
+
 def _clamp_string_fields_to_schema(
     raw: dict[str, Any], response_model: type[BaseModel]
 ) -> dict[str, Any]:
@@ -570,6 +578,12 @@ def _clamp_string_fields_to_schema(
     clamped = dict(raw)
     for name, field in response_model.model_fields.items():
         value = clamped.get(name)
+        nested = _nested_model(field.annotation)
+        if nested is not None and isinstance(value, dict):
+            # #464: free-text fields nested in a sub-object (for example
+            # param_change.reason) overrun their budget the same way.
+            clamped[name] = _clamp_string_fields_to_schema(value, nested)
+            continue
         if not isinstance(value, str):
             continue
         max_len = None
