@@ -102,7 +102,7 @@ def test_data_manager_response_contract_rejects_unknown_shape() -> None:
 
 def test_service_uses_only_the_documented_records_field() -> None:
     class Client:
-        async def get(self, url):
+        async def get(self, url, **kwargs):
             return Response()
 
     class Response:
@@ -150,3 +150,41 @@ def test_calibrated_confidence_is_clamped_and_invalid_confidence_is_skipped() ->
 def test_empty_report_has_executed_overall_group() -> None:
     report = build_report([], CalibrationConfig(minimum_sample=1))
     assert report["groups"][0]["strategy_id"] == "overall"
+
+
+def _capture_headers(monkeypatch, injected: bool) -> dict:
+    import asyncio
+
+    import httpx
+
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(request.headers)
+        return httpx.Response(200, json={"records": []})
+
+    transport = httpx.MockTransport(handler)
+    if injected:
+        svc = ConfidenceCalibrationService(
+            client=httpx.AsyncClient(transport=transport)
+        )
+    else:
+        real = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kw: real(transport=transport, **kw),
+        )
+        svc = ConfidenceCalibrationService()
+    asyncio.run(svc.report())
+    return seen
+
+
+def test_calibration_fetch_sends_service_identity_895(monkeypatch) -> None:
+    monkeypatch.setenv("DM_SERVICE_TOKEN", "t-895")
+    monkeypatch.setenv("DM_SERVICE_NAME", "petrosa-cio")
+    for injected in (True, False):
+        seen = _capture_headers(monkeypatch, injected)
+        assert seen["x-petrosa-service"] == "petrosa-cio"
+        assert seen["authorization"] == "Bearer t-895"
+        assert seen["x-petrosa-issuer"] == "CIO"

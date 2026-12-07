@@ -407,5 +407,9 @@ def test_the_fresh_report_endpoint_read_is_unchanged_and_passes_the_timeout() ->
     )
     asyncio.run(service.report())
     asyncio.run(service.report(timeout=2.0))
-    assert seen[0] == ("http://dm/analysis/calibration/confidence", {})
-    assert seen[1] == ("http://dm/analysis/calibration/confidence", {"timeout": 2.0})
+    url = "http://dm/analysis/calibration/confidence"
+    # shortcut: headers are asserted in test_confidence_calibration.py (#895)
+    assert [(u, {k: v for k, v in kw.items() if k != "headers"}) for u, kw in seen] == [
+        (url, {}),
+        (url, {"timeout": 2.0}),
+    ]

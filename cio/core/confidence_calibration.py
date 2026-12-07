@@ -14,6 +14,7 @@ from typing import Any, Literal, TypedDict
 
 import httpx
 
+from cio.core.internal_headers import internal_headers
 from cio.core.metrics import REPORT_AGE, REPORT_REFRESH
 from cio.core.report_freshness import (
     backoff_seconds,
@@ -296,6 +297,7 @@ class ConfidenceCalibrationService:
         async def fetch(client: httpx.AsyncClient) -> dict[str, Any]:
             response = await client.get(
                 f"{self.data_manager_url}/analysis/calibration/confidence",
+                headers=internal_headers(),
                 **({"timeout": timeout} if timeout is not None else {}),
             )
             response.raise_for_status()
