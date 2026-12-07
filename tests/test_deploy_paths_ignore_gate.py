@@ -101,6 +101,7 @@ def test_changed_file_table() -> None:
         ["VERSION"],
         ["requirements.txt"],
         ["requirements-dev.txt"],
+        ["uv.lock"],
         ["Dockerfile"],
         ["pyproject.toml"],
         ["Makefile"],
@@ -139,11 +140,11 @@ def test_every_dockerfile_copy_input_still_starts_the_workflow() -> None:
             continue
         args = [p for p in parts[1:] if not p.startswith("--")]
         sources.extend(args[:-1])
-    assert {"requirements.txt", "VERSION", "cio/"} <= set(sources)
+    assert {"pyproject.toml", "uv.lock", "VERSION", "cio/"} <= set(sources)
     for src in sources:
         probe = src + "x.py" if src.endswith("/") else src
         assert _push_starts_workflow([probe]), src
-    for path in ("Dockerfile", "requirements.txt", "pyproject.toml", "VERSION"):
+    for path in ("Dockerfile", "uv.lock", "pyproject.toml", "VERSION"):
         assert _push_starts_workflow([path]), path
 
 
