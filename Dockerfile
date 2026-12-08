@@ -17,14 +17,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ \
     && rm -rf /var/lib/apt/lists/*
 
+# uv installs the locked runtime dependencies (petrosa_k8s#1646)
+COPY --from=ghcr.io/astral-sh/uv:0.11.24 /uv /bin/uv
+
 # Create virtual environment
 RUN python -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
+ENV PATH="/opt/venv/bin:$PATH" \
+    UV_PROJECT_ENVIRONMENT=/opt/venv
 
-# Copy requirements and install
-COPY requirements.txt .
-RUN pip install --upgrade pip && \
-    pip install -r requirements.txt
+# Install runtime dependencies exactly as pinned in uv.lock
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-install-project
 
 # Stage 2: Runtime
 FROM python:3.11-slim
