@@ -66,6 +66,7 @@ def test_every_image_push_is_followed_by_the_guard_step(
         if (p / ".github" / "workflows" / workflow).exists()
     )
     deploy = yaml.safe_load((root / ".github" / "workflows" / workflow).read_text())
+    assert deploy.get("concurrency", {}).get("cancel-in-progress") is not True
     pins = "PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@"
     pushes = 0
     for job in deploy["jobs"].values():

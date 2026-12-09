@@ -35,7 +35,8 @@ env:
 
 concurrency:
   group: deploy-${{ github.ref }}
-  cancel-in-progress: true
+  # A started release must never be cancelled by a newer push.
+  cancel-in-progress: false
 
 jobs:
   create-release:
