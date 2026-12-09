@@ -45,7 +45,7 @@ def test_gitops_workflows_link_umbrella_scripts_before_rebase():
         )
 
 
-def test_every_image_push_is_followed_by_the_guard_step():
+def test_every_image_push_is_followed_by_the_guard_step() -> None:
     """Every pushed image gets only a candidate tag, and the guard promotes the version tag (shared-workflows#39)."""
     import yaml
 
