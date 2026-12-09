@@ -60,9 +60,8 @@ def test_every_image_push_is_followed_by_the_guard_step() -> None:
     for job in deploy["jobs"].values():
         steps = job.get("steps", [])
         for index, step in enumerate(steps):
-            if "docker/build-push-action" not in step.get("uses", ""):
-                continue
-            if step["with"].get("push") is not True:
+            is_push = "docker/build-push-action" in step.get("uses", "")
+            if not is_push or step["with"].get("push") is not True:
                 continue
             pushes += 1
             tags = str(step["with"]["tags"])
