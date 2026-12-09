@@ -81,12 +81,11 @@ def test_a_run_that_starts_still_releases_builds_and_deploys_everything() -> Non
     )
 
 
-def test_cancelling_concurrency_is_kept_and_depends_on_the_trigger_filter() -> None:
-    """With cancel-in-progress a started run cancels the one in flight. A docs-only run that
-    started and skipped its jobs would cancel a code deploy and ship nothing; the filter keeps
-    such pushes from starting a run at all."""
+def test_started_release_is_never_cancelled_and_the_trigger_filter_stays() -> None:
+    """A started release run is never cancelled by a newer push (shared-workflows#39); the
+    filter still keeps docs-only pushes from starting a run at all."""
     deploy = _deploy()
-    assert deploy["concurrency"]["cancel-in-progress"] is True
+    assert deploy["concurrency"]["cancel-in-progress"] is False
     assert deploy["concurrency"]["group"] == "deploy-${{ github.ref }}"
     assert "paths-ignore" in _triggers()["push"]
     assert "detect-changes" not in deploy["jobs"]

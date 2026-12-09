@@ -35,7 +35,8 @@ env:
 
 concurrency:
   group: deploy-${{ github.ref }}
-  cancel-in-progress: true
+  # A started release must never be cancelled by a newer push.
+  cancel-in-progress: false
 
 jobs:
   create-release:
@@ -74,6 +75,10 @@ jobs:
     name: Build & Push
     needs: create-release
     runs-on: ubuntu-latest
+    # A release is never cancelled; only re-runs of the same version are serialized.
+    concurrency:
+      group: petrosa-cio-image-${{ needs.create-release.outputs.version }}
+      cancel-in-progress: false
     permissions:
       contents: read
     outputs:
@@ -111,7 +116,7 @@ jobs:
       with:
         context: .
         push: true
-        tags: ${{ steps.meta.outputs.tags }}
+        tags: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-cio:candidate-${{ github.run_id }}-${{ github.run_attempt }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha
         cache-to: type=gha,mode=min
@@ -119,6 +124,14 @@ jobs:
           VERSION=${{ steps.version.outputs.version }}
           COMMIT_SHA=${{ github.sha }}
           CACHE_BUST=${{ github.sha }}
+    - name: Guard and promote release image tag
+      uses: PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@9ceb293b5c72b83ac43193a247c547aab535faa3
+      with:
+        image: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-cio
+        candidate-tag: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+        target-tag: ${{ steps.version.outputs.version }}
+        registry-username: ${{ secrets.DOCKERHUB_USERNAME }}
+        registry-token: ${{ secrets.DOCKERHUB_TOKEN }}
     - name: Validate image integrity
       run: |
         IMAGE=$(echo "${{ steps.meta.outputs.tags }}" | head -n1)

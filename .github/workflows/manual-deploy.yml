@@ -22,6 +22,10 @@ on:
 jobs:
   deploy:
     runs-on: petrosa-org-runners
+    # A release is never cancelled; only re-runs are serialized.
+    concurrency:
+      group: petrosa-cio-image-manual
+      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
@@ -74,12 +78,18 @@ jobs:
         with:
           context: .
           push: true
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-cio:${{
-              steps.bump_version.outputs.new_version }}
-            ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-cio:latest
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-cio:candidate-${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Guard and promote release image tag
+        uses: PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@9ceb293b5c72b83ac43193a247c547aab535faa3
+        with:
+          image: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-cio
+          candidate-tag: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          target-tag: ${{ steps.bump_version.outputs.new_version }}
+          registry-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          registry-token: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Generate GitOps Bot Token
         uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2
