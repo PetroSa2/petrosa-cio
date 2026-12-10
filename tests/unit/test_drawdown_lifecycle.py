@@ -272,7 +272,7 @@ def _route_fixture(save_side_effect, payload=None, action=ActionType.EXECUTE):
         justification="",
         thought_trace="",
     )
-    decision.drawdown = Decision("resume", 20.0)
+    decision.drawdown = Decision("resume", 20.0)  # type: ignore[assignment]
     return router, store, context, decision
 
 
