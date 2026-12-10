@@ -3,6 +3,8 @@ import logging
 from cio.core.context_builder import SIGNAL_STOP_SURFACE
 from cio.core.drawdown import (
     drawdown_enforced,
+    entries_latched,
+    entry_latch_reasons,
     evaluate_drawdown,
     is_closing_intent,
 )
@@ -181,6 +183,20 @@ class CodeEngine:
                 extra={"correlation_id": context.correlation_id},
             )
         closing = is_closing_intent(context.trigger_payload)
+        if entries_latched() and not closing and drawdown_enforced():
+            # petrosa-cio#481: the durable halt state is unknown, so fail closed on new entries.
+            result.hard_blocked = True
+            result.block_reason = (
+                "drawdown_state_unconfirmed: the drawdown lifecycle could not be saved or "
+                f"loaded ({entry_latch_reasons()}); new entries halted"
+            )
+            RISK_GATE_REAL_BREACH.add(1)
+            logger.error(
+                "DRAWDOWN_ENTRIES_LATCHED reasons=%s",
+                entry_latch_reasons(),
+                extra={"correlation_id": context.correlation_id},
+            )
+            return result
         if drawdown.action == "halt" and not closing and drawdown_enforced():
             result.hard_blocked = True
             result.block_reason = (

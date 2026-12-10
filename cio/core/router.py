@@ -18,7 +18,12 @@ from cio.core.cache import AsyncRedisCache
 from cio.core.concentration_cap import evaluate as evaluate_concentration
 from cio.core.decision_log import build_entry
 from cio.core.decision_store import DecisionRecord, DecisionStore
-from cio.core.drawdown import is_closing_intent, reset_drawdown_lifecycle
+from cio.core.drawdown import (
+    is_closing_intent,
+    latch_entries,
+    release_entries,
+    reset_drawdown_lifecycle,
+)
 from cio.core.leverage_arbiter import arbitrate_leverage
 from cio.core.metrics import EXECUTE_SIGNAL_PUBLISHED, EXECUTE_SIGNAL_REJECTED
 from cio.core.pause_payload import build_ta_bot_pause_payload
@@ -255,6 +260,7 @@ class OutputRouter:
         self.cache = cache
         self.pause_registry = pause_registry
         self.drawdown_lifecycle_store = drawdown_lifecycle_store
+        self._pending_lifecycle: Any | None = None
         self.evaluator_subscriber = evaluator_subscriber
         self.position_review_loop = position_review_loop
 
@@ -417,6 +423,11 @@ class OutputRouter:
         entries are held; closing intents still pass.
         """
         reset_drawdown_lifecycle()
+        # Fail closed until a save lands: with no durable halt, a dip under the halt threshold
+        # must not let entries through. The failed step is retried on every route().
+        latch_entries("lifecycle_save_failed")
+        if decision.drawdown is not None:
+            self._pending_lifecycle = decision.drawdown
         payload = getattr(context, "trigger_payload", None)
         closing = isinstance(payload, dict) and is_closing_intent(payload)
         action = decision.action or ActionType.SKIP
@@ -448,6 +459,18 @@ class OutputRouter:
         `vector_client.upsert`, which is the same payload the dead branch used
         to publish.
         """
+        pending = getattr(self, "_pending_lifecycle", None)
+        if pending is not None and self.drawdown_lifecycle_store is not None:
+            try:
+                await self.drawdown_lifecycle_store.save(pending)
+                self._pending_lifecycle = None
+                release_entries("lifecycle_save_failed")
+            except Exception as exc:
+                logger.error(
+                    "DRAWDOWN_LIFECYCLE_PENDING_SAVE_FAILED exc_type=%s; new entries stay blocked",
+                    type(exc).__name__,
+                    extra={"correlation_id": context.correlation_id},
+                )
         if not await self._persist_drawdown_lifecycle(
             decision.drawdown, context.correlation_id
         ):

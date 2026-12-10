@@ -6,6 +6,7 @@ import pytest
 
 import cio.core.router as router_module
 from cio.core.context_builder import ContextBuilder
+from cio.core.drawdown import entries_latched
 from cio.core.drawdown_lifecycle import KEY, DrawdownLifecycleStore
 from cio.core.router import OutputRouter
 from cio.models import (
@@ -323,3 +324,36 @@ async def test_route_does_not_hold_closing_intent_when_save_fails(fast_backoff):
     )
     await router.route(context, decision)
     assert decision.action == ActionType.EXECUTE
+
+
+@pytest.mark.asyncio
+async def test_first_halt_save_failure_latches_entries_until_a_save_lands(
+    fast_backoff,
+):
+    router, store, context, decision = _route_fixture(RuntimeError("x"))
+    await router.route(context, decision)
+    assert entries_latched()
+
+    # Store still down on the next route: the pending halt is retried and the latch stays.
+    store.save.side_effect = RuntimeError("still down")
+    _, _, context2, decision2 = _route_fixture(None)
+    await router.route(context2, decision2)
+    assert entries_latched()
+
+    # Store recovers: the pending step lands and the latch is released.
+    store.save.side_effect = None
+    await router.route(context2, decision2)
+    assert not entries_latched()
+    assert router._pending_lifecycle is None
+
+
+@pytest.mark.asyncio
+async def test_store_load_failure_latches_entries_until_a_load_succeeds():
+    builder = ContextBuilder.__new__(ContextBuilder)
+    builder.drawdown_lifecycle_store = RecordingStore(failure=True)
+    assert await builder._load_drawdown_lifecycle() is None
+    assert entries_latched()
+
+    builder.drawdown_lifecycle_store = RecordingStore(value=None)
+    await builder._load_drawdown_lifecycle()
+    assert not entries_latched()

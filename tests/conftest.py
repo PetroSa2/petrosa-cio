@@ -84,3 +84,13 @@ def fake_portfolio_retry_clock(monkeypatch):
     monkeypatch.setattr(context_builder, "_monotonic", lambda: now[0])
     monkeypatch.setattr(context_builder, "_sleep", fake_sleep)
     return now
+
+
+@pytest.fixture(autouse=True)
+def reset_drawdown_entry_latch():
+    """The fail-closed entry latch (#481) is process-wide; a test must not see another's."""
+    from cio.core.drawdown import _ENTRY_LATCH
+
+    _ENTRY_LATCH.clear()
+    yield
+    _ENTRY_LATCH.clear()
