@@ -183,3 +183,27 @@ async def test_n_routes_make_n_distinct_entries():
             ctx.decision_id = f"dec-{i}"
             await router.route(ctx, _make_decision(ActionType.ADMIT))
     assert [e["decision_id"] for e in seen] == ["dec-0", "dec-1", "dec-2"]
+
+
+def test_enqueue_without_running_loop_drops_and_never_raises(monkeypatch):
+    reasons = _dropped(monkeypatch)
+    log = DecisionLog(base_url="http://dm", client=AsyncMock())
+    assert log.enqueue(_entry()) is False
+    assert reasons == ["enqueue_error"]
+
+
+def test_build_entry_keeps_timeframe():
+    rec = DecisionRecord(
+        strategy_id="s", action="VETO", reasoning_trace="t", confidence=0.3
+    )
+    assert build_entry(rec, None, "15m")["context"]["timeframe"] == "15m"
+
+
+@pytest.mark.asyncio
+async def test_creates_client_lazily_and_counts_connect_error(monkeypatch):
+    reasons = _dropped(monkeypatch)
+    log = DecisionLog(base_url="http://127.0.0.1:1", timeout=0.5)
+    log.enqueue(_entry())
+    await _drain(log)
+    assert reasons and reasons[0] in {"error", "timeout"}
+    await log.aclose()
