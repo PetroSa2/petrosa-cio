@@ -1,8 +1,10 @@
 import json
-from unittest.mock import AsyncMock, MagicMock
+import logging
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import cio.core.router as router_module
 from cio.core.context_builder import ContextBuilder
 from cio.core.drawdown_lifecycle import KEY, DrawdownLifecycleStore
 from cio.core.router import OutputRouter
@@ -243,3 +245,81 @@ async def test_context_loads_lifecycle_and_ignores_store_failure():
 
     builder.drawdown_lifecycle_store = None
     assert await builder._load_drawdown_lifecycle() is None
+
+
+def _route_fixture(save_side_effect, payload=None, action=ActionType.EXECUTE):
+    store = AsyncMock()
+    store.save.side_effect = save_side_effect
+    router = OutputRouter(
+        nats_client=AsyncMock(),
+        vector_client=AsyncMock(),
+        drawdown_lifecycle_store=store,
+    )
+    context = MagicMock(spec=TriggerContext)
+    context.strategy_id = "drawdown_test"
+    context.decision_id = "decision-1"
+    context.correlation_id = "corr-1"
+    context.trigger_payload = payload or {"symbol": "BTCUSDT"}
+    decision = DecisionResult(
+        hard_blocked=False,
+        ev_passes=True,
+        cost_viable=True,
+        regime_confidence=ConfidenceLevel.HIGH,
+        regime_fit=RegimeFit.GOOD,
+        strategy_health=HealthStatus.HEALTHY,
+        activation_recommendation=ActivationRecommendation.RUN,
+        action=action,
+        justification="",
+        thought_trace="",
+    )
+    decision.drawdown = Decision("resume", 20.0)
+    return router, store, context, decision
+
+
+@pytest.fixture
+def fast_backoff(monkeypatch):
+    monkeypatch.setattr(router_module, "DRAWDOWN_LIFECYCLE_SAVE_BACKOFF_SECONDS", 0)
+
+
+@pytest.mark.asyncio
+async def test_route_retries_lifecycle_save_and_recovers(fast_backoff):
+    router, store, context, decision = _route_fixture([RuntimeError("x"), None])
+    with patch.object(router_module, "reset_drawdown_lifecycle") as reset:
+        await router.route(context, decision)
+    assert store.save.await_count == 2
+    reset.assert_not_called()
+    assert decision.action != ActionType.SKIP
+
+
+@pytest.mark.asyncio
+async def test_route_holds_entries_and_discards_step_when_save_keeps_failing(
+    fast_backoff, caplog
+):
+    router, store, context, decision = _route_fixture(RuntimeError("x"))
+    with (
+        patch.object(router_module, "reset_drawdown_lifecycle") as reset,
+        caplog.at_level(logging.ERROR),
+    ):
+        await router.route(context, decision)
+    assert store.save.await_count == 3
+    reset.assert_called_once()
+    assert decision.action == ActionType.SKIP
+    assert "new entries held" in caplog.text
+    assert "decision not routed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_route_counts_metric_when_save_keeps_failing(fast_backoff):
+    router, store, context, decision = _route_fixture(RuntimeError("x"))
+    with patch("cio.core.metrics.AUTO_RESUME_EVENTS") as events:
+        await router.route(context, decision)
+    events.add.assert_called_once_with(1, {"result": "drawdown_lifecycle_save_failed"})
+
+
+@pytest.mark.asyncio
+async def test_route_does_not_hold_closing_intent_when_save_fails(fast_backoff):
+    router, store, context, decision = _route_fixture(
+        RuntimeError("x"), payload={"symbol": "BTCUSDT", "reduce_only": True}
+    )
+    await router.route(context, decision)
+    assert decision.action == ActionType.EXECUTE
