@@ -16,7 +16,7 @@ from cio.core.alerting.fr66_alerts import (
 )
 from cio.core.cache import AsyncRedisCache
 from cio.core.concentration_cap import evaluate as evaluate_concentration
-from cio.core.decision_log import DecisionLog, build_entry
+from cio.core.decision_log import build_entry
 from cio.core.decision_store import DecisionRecord, DecisionStore
 from cio.core.leverage_arbiter import arbitrate_leverage
 from cio.core.metrics import EXECUTE_SIGNAL_PUBLISHED, EXECUTE_SIGNAL_REJECTED
@@ -230,7 +230,7 @@ class OutputRouter:
         drawdown_lifecycle_store: Any | None = None,
         evaluator_subscriber: Any = None,
         position_review_loop: "PositionReviewLoop | None" = None,
-        decision_log: "DecisionLog | None" = None,
+        decision_log: Any | None = None,
     ):
         self.nats_client = nats_client
         self.vector_client = vector_client
