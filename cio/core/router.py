@@ -18,6 +18,12 @@ from cio.core.cache import AsyncRedisCache
 from cio.core.concentration_cap import evaluate as evaluate_concentration
 from cio.core.decision_log import build_entry
 from cio.core.decision_store import DecisionRecord, DecisionStore
+from cio.core.drawdown import (
+    is_closing_intent,
+    latch_entries,
+    release_entries,
+    reset_drawdown_lifecycle,
+)
 from cio.core.leverage_arbiter import arbitrate_leverage
 from cio.core.metrics import EXECUTE_SIGNAL_PUBLISHED, EXECUTE_SIGNAL_REJECTED
 from cio.core.pause_payload import build_ta_bot_pause_payload
@@ -28,6 +34,8 @@ from cio.models.enums import RejectionSource
 from cio.output.translator import TradeEngineTranslator
 
 VALIDATION_ERROR_FREEZE_TTL_SECONDS = 300
+DRAWDOWN_LIFECYCLE_SAVE_ATTEMPTS = 3
+DRAWDOWN_LIFECYCLE_SAVE_BACKOFF_SECONDS = 0.1
 
 try:
     from petrosa_otel import inject_trace_context as _inject_trace_context
@@ -252,6 +260,7 @@ class OutputRouter:
         self.cache = cache
         self.pause_registry = pause_registry
         self.drawdown_lifecycle_store = drawdown_lifecycle_store
+        self._pending_lifecycle: Any | None = None
         self.evaluator_subscriber = evaluator_subscriber
         self.position_review_loop = position_review_loop
 
@@ -377,17 +386,62 @@ class OutputRouter:
 
     async def _persist_drawdown_lifecycle(
         self, drawdown: Any, correlation_id: str
-    ) -> None:
+    ) -> bool:
+        """Save the drawdown lifecycle, retrying; False when it is still not durable (#481)."""
         if self.drawdown_lifecycle_store is None:
-            return
+            return True
+        for attempt in range(1, DRAWDOWN_LIFECYCLE_SAVE_ATTEMPTS + 1):
+            try:
+                await self.drawdown_lifecycle_store.save(drawdown)
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "DRAWDOWN_LIFECYCLE_SAVE_RETRY attempt=%s/%s exc_type=%s",
+                    attempt,
+                    DRAWDOWN_LIFECYCLE_SAVE_ATTEMPTS,
+                    type(exc).__name__,
+                    extra={"correlation_id": correlation_id},
+                )
+                if attempt < DRAWDOWN_LIFECYCLE_SAVE_ATTEMPTS:
+                    await asyncio.sleep(
+                        DRAWDOWN_LIFECYCLE_SAVE_BACKOFF_SECONDS * attempt
+                    )
         try:
-            await self.drawdown_lifecycle_store.save(drawdown)
-        except Exception as exc:
-            logger.warning(
-                "DRAWDOWN_LIFECYCLE_SAVE_FAILED exc_type=%s",
-                type(exc).__name__,
-                extra={"correlation_id": correlation_id},
+            from cio.core.metrics import AUTO_RESUME_EVENTS
+
+            AUTO_RESUME_EVENTS.add(1, {"result": "drawdown_lifecycle_save_failed"})
+        except ImportError:
+            pass
+        return False
+
+    def _hold_after_lifecycle_save_failure(
+        self, context: TriggerContext, decision: DecisionResult
+    ) -> None:
+        """Fail safe: forget the in-memory step and keep the last durable halt (#481).
+
+        The next evaluation reloads the stored lifecycle, so the step is retried. New
+        entries are held; closing intents still pass.
+        """
+        reset_drawdown_lifecycle()
+        # Fail closed until a save lands: with no durable halt, a dip under the halt threshold
+        # must not let entries through. The failed step is retried on every route().
+        latch_entries("lifecycle_save_failed")
+        if decision.drawdown is not None:
+            self._pending_lifecycle = decision.drawdown
+        payload = getattr(context, "trigger_payload", None)
+        closing = isinstance(payload, dict) and is_closing_intent(payload)
+        action = decision.action or ActionType.SKIP
+        if action == ActionType.EXECUTE and not closing:
+            decision.action = ActionType.SKIP
+            decision.justification = (
+                "Drawdown lifecycle state could not be saved; holding new entries"
             )
+        logger.error(
+            "DRAWDOWN_LIFECYCLE_SAVE_FAILED after %s attempts; in-memory step "
+            "discarded, durable state kept, new entries held, retry on next evaluation",
+            DRAWDOWN_LIFECYCLE_SAVE_ATTEMPTS,
+            extra={"correlation_id": context.correlation_id},
+        )
 
     async def route(self, context: TriggerContext, decision: DecisionResult) -> None:
         """
@@ -405,9 +459,22 @@ class OutputRouter:
         `vector_client.upsert`, which is the same payload the dead branch used
         to publish.
         """
-        await self._persist_drawdown_lifecycle(
+        pending = getattr(self, "_pending_lifecycle", None)
+        if pending is not None and self.drawdown_lifecycle_store is not None:
+            try:
+                await self.drawdown_lifecycle_store.save(pending)
+                self._pending_lifecycle = None
+                release_entries("lifecycle_save_failed")
+            except Exception as exc:
+                logger.error(
+                    "DRAWDOWN_LIFECYCLE_PENDING_SAVE_FAILED exc_type=%s; new entries stay blocked",
+                    type(exc).__name__,
+                    extra={"correlation_id": context.correlation_id},
+                )
+        if not await self._persist_drawdown_lifecycle(
             decision.drawdown, context.correlation_id
-        )
+        ):
+            self._hold_after_lifecycle_save_failure(context, decision)
         correlation_id = context.correlation_id
         decision_id = context.decision_id
         # petrosa-cio#211: producers sometimes emit a human display name

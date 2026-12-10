@@ -1973,3 +1973,186 @@ async def test_ta_bot_reads_a_deeper_audit_window_437():
     loop = _tabot_loop(clock, cache, registry, [])
     await loop._resume_one(entry)
     assert loop.http_client.get.await_args.kwargs["params"] == {"limit": 100}
+
+
+class FailingPutRegistry(LLMPauseRegistry):
+    """Registry whose writes can be switched to fail (petrosa-cio#481)."""
+
+    fail = False
+
+    async def put(self, entry):
+        if self.fail:
+            return False
+        return await super().put(entry)
+
+
+def _audit_ok():
+    return response(
+        200,
+        {
+            "success": True,
+            "data": [
+                app_audit_item(
+                    "doji",
+                    "petrosa-cio:doji",
+                    datetime.fromtimestamp(0, UTC).isoformat(),
+                )
+            ],
+        },
+    )
+
+
+async def _failing_setup(entry, http_response):
+    clock = FakeClock()
+    cache = FakeCache()
+    registry = FailingPutRegistry(cache, clock=clock)
+    await registry.put(entry)
+    registry.fail = True
+    http = MagicMock(get=AsyncMock(return_value=_audit_ok()))
+    http.request = AsyncMock(return_value=http_response)
+    nats = AsyncMock()
+    loop = build_loop(clock, cache, registry, http=http, nats=nats)
+    return loop, registry, nats
+
+
+@pytest.mark.asyncio
+async def test_registry_write_failure_defers_resume_success_event(monkeypatch):
+    metrics: list[str] = []
+    monkeypatch.setattr(AutoResumeLoop, "_metric", staticmethod(metrics.append))
+    entry = PauseEntry("doji", "ta-bot", "paused", 0, 0, 0)
+    loop, registry, nats = await _failing_setup(entry, response(200, {"success": True}))
+    await loop.tick()
+    nats.publish.assert_not_awaited()
+    assert "succeeded" not in metrics
+    assert "registry_write_failed_resume_success" in metrics
+    saved = await registry.get("doji")
+    assert saved is not None and saved.status == "paused"
+    registry.fail = False
+    loop.cache.values.pop("cio:auto_resume:lock:doji", None)
+    await loop.tick()
+    saved = await registry.get("doji")
+    assert saved is not None and saved.status == "resumed"
+    nats.publish.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_registry_write_failure_defers_rate_limit_backoff(monkeypatch):
+    metrics: list[str] = []
+    monkeypatch.setattr(AutoResumeLoop, "_metric", staticmethod(metrics.append))
+    entry = PauseEntry("doji", "ta-bot", "paused", 0, 0, 0)
+    loop, registry, nats = await _failing_setup(
+        entry, response(429, {"retry_after": 5})
+    )
+    await loop.tick()
+    assert "registry_write_failed_rate_limited" in metrics
+    saved = await registry.get("doji")
+    assert saved is not None and saved.status == "paused"
+    assert saved.next_attempt_at == 0
+    nats.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_registry_write_failure_defers_failure_backoff(monkeypatch):
+    metrics: list[str] = []
+    monkeypatch.setattr(AutoResumeLoop, "_metric", staticmethod(metrics.append))
+    entry = PauseEntry("doji", "ta-bot", "paused", 0, 0, 0)
+    loop, registry, nats = await _failing_setup(entry, response(500, {}))
+    await loop.tick()
+    assert "registry_write_failed_failure_backoff" in metrics
+    saved = await registry.get("doji")
+    assert saved is not None and saved.attempts == 0
+    nats.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_registry_write_failure_defers_gave_up_alert(monkeypatch):
+    metrics: list[str] = []
+    monkeypatch.setattr(AutoResumeLoop, "_metric", staticmethod(metrics.append))
+    entry = PauseEntry("doji", "ta-bot", "paused", 0, 0, 0, attempts=MAX_ATTEMPTS)
+    loop, registry, nats = await _failing_setup(entry, response(500, {}))
+    await loop.tick()
+    assert "registry_write_failed_gave_up" in metrics
+    assert "gave_up" not in metrics
+    saved = await registry.get("doji")
+    assert saved is not None and saved.status == "paused"
+    nats.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_registry_write_failure_defers_ended_upstream_event(monkeypatch):
+    metrics: list[str] = []
+    monkeypatch.setattr(AutoResumeLoop, "_metric", staticmethod(metrics.append))
+    clock = FakeClock()
+    cache = FakeCache()
+    registry = FailingPutRegistry(cache, clock=clock)
+    entry = PauseEntry(
+        "iceberg", "realtime-strategies", "paused", 0, 0, 0, expires_at=0
+    )
+    await registry.put(entry)
+    registry.fail = True
+    state = response(
+        200,
+        {
+            "success": True,
+            "data": {
+                "state": "running",
+                "changed_by": "x",
+                "changed_at": datetime.fromtimestamp(500, UTC).isoformat(),
+            },
+        },
+    )
+    http = MagicMock(get=AsyncMock(return_value=state), request=AsyncMock())
+    nats = AsyncMock()
+    loop = AutoResumeLoop(
+        registry,
+        healthy_tracker(clock),
+        MagicMock(),
+        http,
+        {"realtime-strategies": "http://rts"},
+        cache,
+        nats,
+        clock=clock,
+    )
+    await loop.tick()
+    assert "registry_write_failed_ended_upstream" in metrics
+    assert "ended_upstream" not in metrics
+    saved = await registry.get("iceberg")
+    assert saved is not None and saved.status == "paused"
+    nats.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_registry_write_failure_defers_renewed_event(monkeypatch):
+    metrics: list[str] = []
+    monkeypatch.setattr(AutoResumeLoop, "_metric", staticmethod(metrics.append))
+    clock = FakeClock()
+    registry = AsyncMock()
+    registry.renew_pause.return_value = True
+    registry.put.return_value = False
+    evaluator = MagicMock()
+    evaluator.pause_evidence.return_value = {"ingest": {"verdict": "unhealthy"}}
+    loop = AutoResumeLoop(
+        registry,
+        healthy_tracker(clock),
+        MagicMock(),
+        MagicMock(),
+        {"realtime-strategies": "http://realtime"},
+        MagicMock(),
+        AsyncMock(),
+        evaluator_subscriber=evaluator,
+        clock=clock,
+    )
+    monkeypatch.setattr(loop, "_extend_upstream_pause", AsyncMock(return_value=False))
+    entry = PauseEntry(
+        "iceberg_detector",
+        "realtime-strategies",
+        "paused",
+        0,
+        0,
+        1800,
+        guarded_evidence={"ingest": {"verdict": "unhealthy"}},
+    )
+    assert await loop._recheck_guarded_reasons(entry) is True
+    assert "registry_write_failed_renew" in metrics
+    assert "renewed" not in metrics
+    loop.nats_client.publish.assert_not_awaited()

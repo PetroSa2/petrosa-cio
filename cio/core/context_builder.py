@@ -17,6 +17,7 @@ except ImportError:  # pragma: no cover — py310 compatibility
 import httpx
 
 from cio.core.arbiter import _PAUSE_GUARD_POLICY
+from cio.core.drawdown import latch_entries, release_entries
 from cio.core.evaluator_subscriber import PAUSE_GUARD_SUBSYSTEMS
 from cio.core.internal_headers import internal_headers
 from cio.core.metrics import REPORT_AGE, REPORT_REFRESH
@@ -843,13 +844,17 @@ class ContextBuilder:
         if self.drawdown_lifecycle_store is None:
             return None
         try:
-            return await self.drawdown_lifecycle_store.load()
+            loaded = await self.drawdown_lifecycle_store.load()
         except Exception as exc:
-            logger.warning(
-                "DRAWDOWN_LIFECYCLE_LOAD_FAILED exc_type=%s",
+            latch_entries("lifecycle_load_failed")
+            logger.error(
+                "DRAWDOWN_LIFECYCLE_LOAD_FAILED exc_type=%s; new entries blocked until the "
+                "stored state loads",
                 type(exc).__name__,
             )
             return None
+        release_entries("lifecycle_load_failed")
+        return loaded
 
     @staticmethod
     def _merge_drawdown_lifecycle(

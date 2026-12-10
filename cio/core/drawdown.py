@@ -100,6 +100,27 @@ def reset_drawdown_lifecycle() -> None:
     _HALT_LIFECYCLE = None
 
 
+# Fail-closed latch (#481): while the durable halt state is unknown (a lifecycle save failed or the
+# stored state could not be loaded), new entries are blocked. Closing intents still pass.
+_ENTRY_LATCH: set[str] = set()
+
+
+def latch_entries(reason: str) -> None:
+    _ENTRY_LATCH.add(reason)
+
+
+def release_entries(reason: str) -> None:
+    _ENTRY_LATCH.discard(reason)
+
+
+def entries_latched() -> bool:
+    return bool(_ENTRY_LATCH)
+
+
+def entry_latch_reasons() -> str:
+    return ",".join(sorted(_ENTRY_LATCH))
+
+
 def is_closing_intent(payload: dict[str, Any]) -> bool:
     """A close or reduce-only intent: never blocked or reduced by the drawdown steps."""
     if payload.get("reduce_only") is True:

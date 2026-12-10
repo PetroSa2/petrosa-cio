@@ -9,8 +9,10 @@ from cio.core.assembler import DecisionAssembler
 from cio.core.context_builder import ContextBuilder
 from cio.core.drawdown import (
     basket_sigma,
+    entries_latched,
     evaluate_drawdown,
     is_closing_intent,
+    latch_entries,
     reset_drawdown_lifecycle,
 )
 from cio.core.engine import CodeEngine
@@ -808,3 +810,16 @@ def test_a_persisted_start_is_unchanged_by_an_old_peak():
     reset_drawdown_lifecycle()
     result = evaluate_drawdown(persisted, inputs, now=t)
     assert result.lifecycle_event == "resume"
+
+
+def test_latched_entries_are_blocked_below_the_halt_threshold_but_closes_pass():
+    # petrosa-cio#481: no durable halt is known, so a dip under the threshold must not admit.
+    latch_entries("lifecycle_save_failed")
+    assert entries_latched()
+    entry = CodeEngine.run(_context(drawdown=_dd(0.0), inputs=_inputs()))
+    assert entry.hard_blocked is True
+    assert "drawdown_state_unconfirmed" in (entry.block_reason or "")
+    close = CodeEngine.run(
+        _context(drawdown=_dd(0.0), inputs=_inputs(), payload={"action": "close"})
+    )
+    assert "drawdown_state_unconfirmed" not in (close.block_reason or "")
