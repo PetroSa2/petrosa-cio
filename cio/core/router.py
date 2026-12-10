@@ -16,6 +16,7 @@ from cio.core.alerting.fr66_alerts import (
 )
 from cio.core.cache import AsyncRedisCache
 from cio.core.concentration_cap import evaluate as evaluate_concentration
+from cio.core.decision_log import build_entry
 from cio.core.decision_store import DecisionRecord, DecisionStore
 from cio.core.leverage_arbiter import arbitrate_leverage
 from cio.core.metrics import EXECUTE_SIGNAL_PUBLISHED, EXECUTE_SIGNAL_REJECTED
@@ -229,6 +230,7 @@ class OutputRouter:
         drawdown_lifecycle_store: Any | None = None,
         evaluator_subscriber: Any = None,
         position_review_loop: "PositionReviewLoop | None" = None,
+        decision_log: Any | None = None,
     ):
         self.nats_client = nats_client
         self.vector_client = vector_client
@@ -237,6 +239,7 @@ class OutputRouter:
         # keeping the construction surface backwards-compatible.
         self.authority_store = authority_store
         self.decision_store = decision_store
+        self.decision_log = decision_log
         # Allow explicit arguments to override environment-based configuration.
         self.ta_bot_url = ta_bot_url or os.getenv("TA_BOT_URL", "")
         self.realtime_strategies_url = realtime_strategies_url or os.getenv(
@@ -1303,7 +1306,7 @@ class OutputRouter:
             )
 
         # Record in the dashboard decision store (#654).
-        if self.decision_store is not None:
+        if self.decision_store is not None or self.decision_log is not None:
             _confidence_map = {"HIGH": 0.9, "MEDIUM": 0.6, "LOW": 0.3}
             # FR53 / P3.4 (#130): surface structured rejection_source +
             # strategy_revision_id so the operator dashboard can show "why" +
@@ -1331,38 +1334,51 @@ class OutputRouter:
                 extra={"correlation_id": correlation_id},
             )
 
-            self.decision_store.record(
-                DecisionRecord(
-                    strategy_id=strategy_id,
-                    action=action.value,
-                    reasoning_trace=(
-                        decision.thought_trace or decision.justification or ""
-                    ),
-                    confidence=_confidence_map.get(
-                        getattr(decision.regime_confidence, "value", "").upper(), 0.5
-                    ),
-                    arbiter=decision.arbiter,
-                    decision_id=decision_id,
-                    rejection_source=rejection_source_value,
-                    strategy_revision_id=getattr(context, "strategy_revision_id", None),
-                    pre_decision_context=getattr(context, "pre_decision_context", None),
-                    decided_leverage=leverage_decision.decided_leverage,
-                    sizing=decision.sizing
-                    if isinstance(decision.sizing, BaseModel)
-                    else None,
-                    drawdown=decision.drawdown
-                    if isinstance(decision.drawdown, BaseModel)
-                    else None,
-                    net_ev_gate=decision.net_ev_gate
-                    if isinstance(decision.net_ev_gate, BaseModel)
-                    else None,
-                    new_notional_usd=(
-                        decision.computed_position_size_usd or 0.0
-                        if action == ActionType.EXECUTE
-                        else 0.0
-                    ),
-                )
+            decision_record = DecisionRecord(
+                strategy_id=strategy_id,
+                action=action.value,
+                reasoning_trace=(
+                    decision.thought_trace or decision.justification or ""
+                ),
+                confidence=_confidence_map.get(
+                    getattr(decision.regime_confidence, "value", "").upper(), 0.5
+                ),
+                arbiter=decision.arbiter,
+                decision_id=decision_id,
+                rejection_source=rejection_source_value,
+                strategy_revision_id=getattr(context, "strategy_revision_id", None),
+                pre_decision_context=getattr(context, "pre_decision_context", None),
+                decided_leverage=leverage_decision.decided_leverage,
+                sizing=decision.sizing
+                if isinstance(decision.sizing, BaseModel)
+                else None,
+                drawdown=decision.drawdown
+                if isinstance(decision.drawdown, BaseModel)
+                else None,
+                net_ev_gate=decision.net_ev_gate
+                if isinstance(decision.net_ev_gate, BaseModel)
+                else None,
+                new_notional_usd=(
+                    decision.computed_position_size_usd or 0.0
+                    if action == ActionType.EXECUTE
+                    else 0.0
+                ),
             )
+            if self.decision_store is not None:
+                self.decision_store.record(decision_record)
+            if self.decision_log is not None:
+                # Fire and forget: enqueue never awaits and never raises.
+                trigger = getattr(context, "trigger_payload", None)
+                timeframe = (
+                    trigger.get("timeframe") if isinstance(trigger, dict) else None
+                )
+                self.decision_log.enqueue(
+                    build_entry(
+                        decision_record,
+                        _decision_symbol(context),
+                        timeframe if isinstance(timeframe, str) else None,
+                    )
+                )
 
         # P8-AC2b (#139): emit `alerts.cio.<action>.<strategy_id>` for every
         # governance ActionType (VETO / DEMOTE / RETIRE / EXIT_NOW). Best-effort
