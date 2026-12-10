@@ -31,6 +31,7 @@ from cio.core.auto_resume import (
 from cio.core.cache import AsyncRedisCache
 from cio.core.confidence_calibration import ConfidenceCalibrationService
 from cio.core.context_builder import ContextBuilder
+from cio.core.decision_log import DecisionLog
 from cio.core.decision_store import DecisionStore
 from cio.core.drawdown_lifecycle import DrawdownLifecycleStore
 from cio.core.durable_state import DataManagerStateStore
@@ -520,6 +521,7 @@ async def main():
         realtime_strategies_url=realtime_strategies_url,
         cache=cache,
         decision_store=app.state.decision_store,
+        decision_log=DecisionLog(),
         pause_registry=pause_registry,
         drawdown_lifecycle_store=drawdown_lifecycle_store,
     )
