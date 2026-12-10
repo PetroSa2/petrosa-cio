@@ -567,6 +567,22 @@ class AutoResumeLoop:
         except ImportError:
             pass
 
+    async def _persist(self, entry: PauseEntry, site: str) -> bool:
+        """Write the entry; on failure log an error and count it (petrosa-cio#481).
+
+        Callers must not publish success when this returns False: the stored entry stays
+        as it was (paused), so the next tick retries.
+        """
+        if await self.registry.put(entry):
+            return True
+        logger.error(
+            f"AUTO_RESUME_REGISTRY_WRITE_FAILED site={site} "
+            f"strategy_id={entry.strategy_id} status={entry.status}; staying paused, "
+            "no success published, retry next tick"
+        )
+        self._metric(f"registry_write_failed_{site}")
+        return False
+
     @staticmethod
     def _probe_metric(result: str) -> None:
         try:
@@ -650,7 +666,9 @@ class AutoResumeLoop:
             # The upstream pause still ends at its old expiry; keep paused_at at the old pause so
             # the precheck recognises that end (changed_at after paused_at) instead of failing.
             entry.paused_at = previous_paused_at
-            await self.registry.put(entry)
+            if not await self._persist(entry, "renew"):
+                # petrosa-cio#481: stay halted; the stored entry is retried on the next tick.
+                return True
         await self._publish_lifecycle_event("renewed", entry, evidence=current)
         self._metric("renewed")
         return True
@@ -886,7 +904,8 @@ class AutoResumeLoop:
                     entry.resumed_at = now
                     entry.attempts = 0
                     entry.next_attempt_at = 0.0
-                    await self.registry.put(entry)
+                    if not await self._persist(entry, "ended_upstream"):
+                        return
                     logger.info(
                         f"AUTO_RESUME_ENDED_UPSTREAM strategy_id={entry.strategy_id} "
                         f"changed_by={state.get('changed_by')} changed_at={state.get('changed_at')} "
@@ -1037,7 +1056,7 @@ class AutoResumeLoop:
                 except Exception:
                     pass
                 entry.next_attempt_at = self.clock() + retry_after
-                await self.registry.put(entry)
+                await self._persist(entry, "rate_limited")
                 logger.warning(
                     f"AUTO_RESUME_RATE_LIMITED strategy_id={entry.strategy_id} "
                     f"retry_after_s={retry_after}"
@@ -1063,7 +1082,8 @@ class AutoResumeLoop:
         entry.resumed_at = now
         entry.attempts = 0
         entry.next_attempt_at = 0.0
-        await self.registry.put(entry)
+        if not await self._persist(entry, "resume_success"):
+            return
         logger.info(
             f"AUTO_RESUME_SUCCEEDED strategy_id={entry.strategy_id} service={entry.service} "
             f"paused_for_s={int(now - entry.paused_at)} flap_count={entry.flap_count}"
@@ -1092,7 +1112,7 @@ class AutoResumeLoop:
         if entry.attempts >= MAX_ATTEMPTS:
             await self._give_up(entry, "failed_attempts", detail)
             return
-        await self.registry.put(entry)
+        await self._persist(entry, "failure_backoff")
 
     async def _give_up(
         self, entry: PauseEntry, reason: str, detail: str | None = None
@@ -1123,7 +1143,8 @@ class AutoResumeLoop:
             f"attempts={entry.attempts} flap_count={entry.flap_count} — {outcome}, "
             f"detail={detail or '<none>'}"
         )
-        await self.registry.put(entry)
+        if not await self._persist(entry, "gave_up"):
+            return
         logger.error(justification)
         self._metric("gave_up")
         await publish_fr66_alert(

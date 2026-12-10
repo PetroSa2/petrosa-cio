@@ -377,17 +377,25 @@ class OutputRouter:
 
     async def _persist_drawdown_lifecycle(
         self, drawdown: Any, correlation_id: str
-    ) -> None:
+    ) -> bool:
         if self.drawdown_lifecycle_store is None:
-            return
+            return True
         try:
             await self.drawdown_lifecycle_store.save(drawdown)
         except Exception as exc:
-            logger.warning(
-                "DRAWDOWN_LIFECYCLE_SAVE_FAILED exc_type=%s",
+            logger.error(
+                "DRAWDOWN_LIFECYCLE_SAVE_FAILED exc_type=%s; decision not routed",
                 type(exc).__name__,
                 extra={"correlation_id": correlation_id},
             )
+            try:
+                from cio.core.metrics import AUTO_RESUME_EVENTS
+
+                AUTO_RESUME_EVENTS.add(1, {"result": "drawdown_lifecycle_save_failed"})
+            except ImportError:
+                pass
+            return False
+        return True
 
     async def route(self, context: TriggerContext, decision: DecisionResult) -> None:
         """
@@ -405,6 +413,8 @@ class OutputRouter:
         `vector_client.upsert`, which is the same payload the dead branch used
         to publish.
         """
+        # shortcut: a failed lifecycle save is logged and counted but routing continues, since
+        # dropping decisions on a data-manager outage is riskier; no retry queue (#481).
         await self._persist_drawdown_lifecycle(
             decision.drawdown, context.correlation_id
         )

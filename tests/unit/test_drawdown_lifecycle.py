@@ -187,12 +187,12 @@ async def test_router_persists_lifecycle_without_blocking_on_store_failure():
     router.drawdown_lifecycle_store = store
     decision = Decision("rehalt", 20.0)
 
-    await router._persist_drawdown_lifecycle(decision, "corr-1")
+    assert await router._persist_drawdown_lifecycle(decision, "corr-1") is True
 
     assert store.saved == [decision]
 
     router.drawdown_lifecycle_store = RecordingStore(failure=True)
-    await router._persist_drawdown_lifecycle(decision, "corr-2")
+    assert await router._persist_drawdown_lifecycle(decision, "corr-2") is False
 
 
 @pytest.mark.asyncio
