@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_DM_URL = "http://petrosa-data-manager:80"
+DEFAULT_DM_URL = "http://petrosa-data-manager:80"
 DECISION_LOG_PATH = "/api/v1/decision-log"
 DEFAULT_QUEUE_SIZE = 1000
 DEFAULT_TIMEOUT_SECONDS = 2.0
@@ -72,9 +74,8 @@ class DecisionLog:
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        self._url = (
-            base_url or os.getenv("DATA_MANAGER_URL", "http://petrosa-data-manager:80")
-        ).rstrip("/") + DECISION_LOG_PATH
+        root = base_url or os.getenv("DATA_MANAGER_URL") or DEFAULT_DM_URL
+        self._url = root.rstrip("/") + DECISION_LOG_PATH
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max_queue)
         self._timeout = timeout
         self._client = client

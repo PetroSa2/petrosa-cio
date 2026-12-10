@@ -1368,9 +1368,9 @@ class OutputRouter:
                 self.decision_store.record(decision_record)
             if self.decision_log is not None:
                 # Fire and forget: enqueue never awaits and never raises.
-                payload = getattr(context, "trigger_payload", None)
+                trigger = getattr(context, "trigger_payload", None)
                 timeframe = (
-                    payload.get("timeframe") if isinstance(payload, dict) else None
+                    trigger.get("timeframe") if isinstance(trigger, dict) else None
                 )
                 self.decision_log.enqueue(
                     build_entry(
