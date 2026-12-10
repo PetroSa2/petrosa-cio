@@ -80,7 +80,8 @@ def test_build_entry_shape():
 
 
 @pytest.mark.asyncio
-async def test_posts_entry_with_auth_headers():
+async def test_posts_entry_with_auth_headers(monkeypatch):
+    monkeypatch.setenv("DM_SERVICE_NAME", "petrosa-cio")
     client = AsyncMock()
     client.post.return_value = httpx.Response(200, json={})
     log = DecisionLog(base_url="http://dm", client=client)
@@ -88,7 +89,9 @@ async def test_posts_entry_with_auth_headers():
     await _drain(log)
     url = client.post.call_args.args[0]
     assert url == "http://dm/api/v1/decision-log"
-    assert client.post.call_args.kwargs["headers"]["X-Petrosa-Issuer"] == "CIO"
+    headers = client.post.call_args.kwargs["headers"]
+    assert headers["X-Petrosa-Issuer"] == "CIO"
+    assert headers["X-Petrosa-Service"] == "petrosa-cio"
     await log.aclose()
 
 
@@ -119,6 +122,7 @@ async def test_queue_full_drops_and_counts(monkeypatch):
     [
         (httpx.ReadTimeout("slow"), "timeout"),
         (httpx.Response(503), "http_5xx"),
+        (httpx.Response(403), "http_4xx"),
         (RuntimeError("boom"), "error"),
     ],
 )
@@ -160,7 +164,8 @@ async def test_route_does_not_await_write_and_keeps_outcome():
             timeout=2,
         )
     assert log._queue.qsize() + client.post.call_count == 1
-    assert len(store.recent(datetime.now(UTC) - timedelta(minutes=1))) == 1
+    recent = store.recent(datetime.now(UTC) - timedelta(minutes=1))
+    assert [r.action for r in recent] == [ActionType.ADMIT.value]
     await log.aclose()
 
 
@@ -206,4 +211,29 @@ async def test_creates_client_lazily_and_counts_connect_error(monkeypatch):
     log.enqueue(_entry())
     await _drain(log)
     assert reasons and reasons[0] in {"error", "timeout"}
+    await log.aclose()
+
+
+@pytest.mark.asyncio
+async def test_qa_identity_is_skipped_without_posting(monkeypatch):
+    monkeypatch.setenv("DM_SERVICE_NAME", "cio-qa")
+    reasons = _dropped(monkeypatch)
+    client = AsyncMock()
+    log = DecisionLog(base_url="http://dm", client=client)
+    assert log.enqueue(_entry()) is False
+    await asyncio.sleep(0)
+    assert reasons == ["caller_not_allowed"]
+    assert client.post.call_count == 0
+    assert log._queue.qsize() == 0
+
+
+@pytest.mark.asyncio
+async def test_prod_identity_is_posted(monkeypatch):
+    monkeypatch.setenv("DM_SERVICE_NAME", "cio")
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(200, json={})
+    log = DecisionLog(base_url="http://dm", client=client)
+    assert log.enqueue(_entry()) is True
+    await _drain(log)
+    assert client.post.call_count == 1
     await log.aclose()

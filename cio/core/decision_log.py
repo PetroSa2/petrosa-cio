@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DM_URL = "http://petrosa-data-manager:80"
 DEFAULT_DM_URL = "http://petrosa-data-manager:80"
+# data-manager accepts only these verified caller names on the decision-log route; QA (cio-qa) is refused.
+ALLOWED_CALLERS = frozenset({"cio", "petrosa-cio"})
 DECISION_LOG_PATH = "/api/v1/decision-log"
 DEFAULT_QUEUE_SIZE = 1000
 DEFAULT_TIMEOUT_SECONDS = 2.0
@@ -76,6 +78,11 @@ class DecisionLog:
     ) -> None:
         root = base_url or os.getenv("DATA_MANAGER_URL") or DEFAULT_DM_URL
         self._url = root.rstrip("/") + DECISION_LOG_PATH
+        self._enabled = os.getenv("DM_SERVICE_NAME", "petrosa-cio") in ALLOWED_CALLERS
+        if not self._enabled:
+            logger.info(
+                "decision_log disabled: DM_SERVICE_NAME is not an allowed caller"
+            )
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max_queue)
         self._timeout = timeout
         self._client = client
@@ -83,6 +90,9 @@ class DecisionLog:
 
     def enqueue(self, entry: dict[str, Any]) -> bool:
         """Queue one entry without blocking. Returns False when it was dropped."""
+        if not self._enabled:
+            self._drop("caller_not_allowed")
+            return False
         try:
             if self._worker is None or self._worker.done():
                 self._worker = asyncio.get_running_loop().create_task(self._run())
