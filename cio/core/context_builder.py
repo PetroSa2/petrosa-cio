@@ -2053,7 +2053,12 @@ class ContextBuilder:
             data = response.json()
 
             # Map Data Manager parameters to CIO StrategyDefaults
-            params = data.get("parameters", {})
+            # Data Manager wraps the config as {success, data: {parameters, ...}};
+            # the older flat {parameters: ...} shape is still accepted.
+            body = data.get("data", data) if isinstance(data, dict) else {}
+            if not isinstance(body, dict):
+                body = {}
+            params = body.get("parameters") or {}
             if not params:
                 if gaps is not None:
                     gaps.append(
