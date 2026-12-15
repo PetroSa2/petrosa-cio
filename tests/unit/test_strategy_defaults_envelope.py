@@ -1,6 +1,6 @@
 """Strategy defaults are read from the data-manager envelope and the flat shape."""
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -17,13 +17,14 @@ PARAMS = {
 
 async def _fetch(payload):
     builder = ContextBuilder(data_manager_url="http://dm", tradeengine_url="http://te")
-    builder.client.get = AsyncMock(
+    mock_get = AsyncMock(
         return_value=MagicMock(
             status_code=200, raise_for_status=lambda: None, json=lambda: payload
         )
     )
     gaps: list[ContextGap] = []
-    result = await builder._fetch_strategy_defaults("s1", "cid", gaps=gaps)
+    with patch.object(builder.client, "get", mock_get):
+        result = await builder._fetch_strategy_defaults("s1", "cid", gaps=gaps)
     await builder.close()
     return result, gaps
 
