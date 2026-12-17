@@ -1028,7 +1028,7 @@ async def test_fence_stripping_without_closing_fence():
 
 @pytest.mark.asyncio
 async def test_complete_with_schema_transport_error_emits_fallback_skip(caplog):
-    """Transport errors return SAFE_DEFAULTS with LLM_PARSE_FAILURE_SKIP (transport)."""
+    """Transport errors return SAFE_DEFAULTS with LLM_TRANSPORT_FAILURE_SKIP."""
     from cio.models import SAFE_DEFAULTS
 
     caplog.set_level(logging.ERROR, logger="cio.clients.llm_client")
@@ -1058,11 +1058,12 @@ async def test_complete_with_schema_transport_error_emits_fallback_skip(caplog):
     ) in messages
     assert any(
         message.startswith(
-            "LLM_PARSE_FAILURE_SKIP prompt_id=PETROSA_PROMPT_ACTION_CLASSIFIER "
+            "LLM_TRANSPORT_FAILURE_SKIP prompt_id=PETROSA_PROMPT_ACTION_CLASSIFIER "
             "reason=transport_error"
         )
         for message in messages
     )
+    assert "LLM_PARSE_FAILURE_SKIP" not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -820,7 +820,7 @@ class CIO_LLM_Client(ABC):
             except ImportError:
                 pass
             logger.error(
-                f"LLM_PARSE_FAILURE_SKIP prompt_id={prompt_id} reason=transport_error "
+                f"LLM_TRANSPORT_FAILURE_SKIP prompt_id={prompt_id} reason=transport_error "
                 f"error={raw.error}",
                 extra={
                     "prompt_id": prompt_id,
