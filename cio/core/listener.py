@@ -2,7 +2,7 @@ import json
 import logging
 import os
 import uuid
-from typing import Protocol
+from typing import Any, Protocol
 
 from nats.aio.client import Client as NATS
 from nats.aio.msg import Msg
@@ -11,7 +11,7 @@ from cio.core import stage_timing
 from cio.core.arbiter import SignalArbiter
 from cio.core.context_builder import ContextBuilder
 from cio.core.drawdown import is_closing_intent
-from cio.core.metrics import nats_metrics_callback
+from cio.core.metrics import INTENTS_WITHOUT_STRATEGY, nats_metrics_callback
 from cio.core.router import OutputRouter
 from cio.models import DecisionResult, TriggerContext, TriggerType
 
@@ -23,6 +23,12 @@ def deployment_environment() -> str:
     if environment not in {"qa", "production"}:
         raise RuntimeError("DEPLOYMENT_TIER must be qa or production")
     return environment
+
+
+def names_a_strategy(payload: dict[str, Any]) -> bool:
+    """Whether the intent carries a real ``strategy_id``, not a missing one or a placeholder (#497)."""
+    strategy_id = str(payload.get("strategy_id") or "").strip().lower()
+    return strategy_id not in {"", "unknown", "none", "null"}
 
 
 class EnforcerProtocol(Protocol):
@@ -103,6 +109,19 @@ class NATSListener:
                 f"Failed to parse NATS payload: {e}",
                 extra={"correlation_id": correlation_id},
             )
+            return
+
+        # #497: an opening intent without a strategy would open a position no strategy owns. Refused before
+        # the arbiter, so it cannot suppress a valid signal. A close still passes: it must never be blocked.
+        if not names_a_strategy(payload) and not is_closing_intent(payload):
+            logger.warning(
+                "MISSING_STRATEGY_ID: refusing opening intent on %s strategy_id=%r symbol=%s",
+                msg.subject,
+                payload.get("strategy_id"),
+                payload.get("symbol"),
+                extra={"correlation_id": correlation_id},
+            )
+            INTENTS_WITHOUT_STRATEGY.add(1)
             return
 
         stage_timing.begin()
