@@ -19,6 +19,7 @@ import httpx
 from cio.core.arbiter import _PAUSE_GUARD_POLICY
 from cio.core.drawdown import latch_entries, release_entries
 from cio.core.evaluator_subscriber import PAUSE_GUARD_SUBSYSTEMS
+from cio.core.http_transport import ReadRetryTransport
 from cio.core.internal_headers import internal_headers
 from cio.core.metrics import REPORT_AGE, REPORT_REFRESH
 from cio.core.order_levels import carried_order_distances
@@ -378,6 +379,7 @@ class ContextBuilder:
         self.client = httpx.AsyncClient(
             timeout=timeout_s,
             headers=internal_headers(),
+            transport=ReadRetryTransport(),
         )
 
     async def build(
