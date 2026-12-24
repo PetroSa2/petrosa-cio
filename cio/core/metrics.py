@@ -285,6 +285,11 @@ NON_ACTIONABLE_INTENTS = meter.create_counter(
     description="Trade intents skipped before reasoning because their token is non-actionable",
 )
 
+INTENTS_WITHOUT_STRATEGY = meter.create_counter(
+    "cio_intents_without_strategy_total",
+    description="Opening trade intents refused because they name no strategy",
+)
+
 EXECUTE_SIGNAL_PUBLISHED = meter.create_counter(
     "cio_execute_signal_published_total",
     description="Execute decisions published to the tradeengine signals subject",
