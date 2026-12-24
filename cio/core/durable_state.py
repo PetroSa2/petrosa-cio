@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from cio.core.http_transport import ReadRetryTransport
 from cio.core.internal_headers import internal_headers
 
 logger = logging.getLogger(__name__)
@@ -71,7 +72,9 @@ class DataManagerStateStore:
         self.timeout = httpx.Timeout(
             read_timeout, connect=min(STORE_CONNECT_TIMEOUT_SECONDS, read_timeout)
         )
-        self._client = httpx.AsyncClient(timeout=self.timeout)
+        self._client = httpx.AsyncClient(
+            timeout=self.timeout, transport=ReadRetryTransport()
+        )
 
     @property
     def _entries_url(self) -> str:

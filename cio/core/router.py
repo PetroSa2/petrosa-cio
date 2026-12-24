@@ -24,6 +24,7 @@ from cio.core.drawdown import (
     release_entries,
     reset_drawdown_lifecycle,
 )
+from cio.core.http_transport import ReadRetryTransport
 from cio.core.leverage_arbiter import arbitrate_leverage
 from cio.core.metrics import EXECUTE_SIGNAL_PUBLISHED, EXECUTE_SIGNAL_REJECTED
 from cio.core.pause_payload import build_ta_bot_pause_payload
@@ -289,6 +290,7 @@ class OutputRouter:
                 "X-Petrosa-Internal-Token": token,
             },
             timeout=httpx.Timeout(15.0, connect=15.0, read=15.0, write=15.0),
+            transport=ReadRetryTransport(),
         )
 
     @staticmethod

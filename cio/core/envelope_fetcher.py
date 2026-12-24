@@ -34,6 +34,7 @@ from typing import Any
 
 import httpx
 
+from cio.core.http_transport import ReadRetryTransport
 from cio.core.internal_headers import internal_headers
 
 logger = logging.getLogger(__name__)
@@ -87,7 +88,9 @@ class EnvelopeFetcher:
         self._timeout = float(timeout_seconds)
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
-            timeout=self._timeout, headers=internal_headers()
+            timeout=self._timeout,
+            headers=internal_headers(),
+            transport=ReadRetryTransport(),
         )
         self._cache: dict[str, _CacheEntry] = {}
         self._lock = asyncio.Lock()

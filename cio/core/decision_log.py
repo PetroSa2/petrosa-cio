@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from cio.core.http_transport import ReadRetryTransport
 from cio.core.internal_headers import internal_headers
 from cio.core.metrics import meter
 
@@ -112,7 +113,9 @@ class DecisionLog:
     async def _post(self, entry: dict[str, Any]) -> None:
         try:
             if self._client is None:
-                self._client = httpx.AsyncClient(timeout=self._timeout)
+                self._client = httpx.AsyncClient(
+                    timeout=self._timeout, transport=ReadRetryTransport()
+                )
             response = await self._client.post(
                 self._url,
                 json=entry,
