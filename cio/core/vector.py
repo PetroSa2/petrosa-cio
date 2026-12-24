@@ -1,4 +1,5 @@
 import logging
+from collections import deque
 from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
@@ -19,11 +20,15 @@ class VectorClientProtocol(Protocol):
         ...
 
 
+# Nothing reads MockVectorClient._storage, so keep only a short recent tail.
+MOCK_STORAGE_MAXLEN = 200
+
+
 class MockVectorClient:
     """Mock for local development."""
 
     def __init__(self, llm_client=None):
-        self._storage = []
+        self._storage: deque[dict[str, Any]] = deque(maxlen=MOCK_STORAGE_MAXLEN)
         self.llm_client = llm_client
 
     async def query(self, strategy_id: str, limit: int = 5) -> str:
