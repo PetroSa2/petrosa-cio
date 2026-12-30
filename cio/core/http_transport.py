@@ -10,6 +10,10 @@ logger = logging.getLogger(__name__)
 #: request sent just as the server closes gets no response, so CIO lets go of an idle connection first.
 KEEPALIVE_EXPIRY_S = 3.0
 
+#: How a hang-up before the response shows: a clean close, or a reset while the request was on its way. A timeout is
+#: not one of them.
+HANG_UP_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
+
 
 class ReadRetryTransport(httpx.AsyncHTTPTransport):
     """Drops idle connections before the server does, and repeats a GET once when the server hung up on it."""
@@ -26,8 +30,13 @@ class ReadRetryTransport(httpx.AsyncHTTPTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         try:
             return await super().handle_async_request(request)
-        except httpx.RemoteProtocolError as exc:
+        except HANG_UP_ERRORS as exc:
             if request.method != "GET":
                 raise  # a write may have been applied
-            logger.info("HTTP_READ_RETRY url=%s detail=%s", request.url, exc)
+            logger.info(
+                "HTTP_READ_RETRY url=%s exc_type=%s detail=%s",
+                request.url,
+                type(exc).__name__,
+                exc,
+            )
             return await super().handle_async_request(request)
