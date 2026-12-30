@@ -12,15 +12,22 @@ from typing import TYPE_CHECKING, Protocol
 from cio.core.cache import AsyncRedisCache, CacheUnavailable
 from cio.core.evaluator_subscriber import PAUSE_GUARD_SUBSYSTEMS
 from cio.core.metrics import meter
-from cio.core.position_review_loop import REVIEW_SYMBOL_KEY
-from cio.models import TriggerType
+from cio.core.position_review_loop import REVIEW_SYMBOL_KEY, PositionReviewLoop
+from cio.models import ActionType, TriggerType
+from cio.models.decision import DecisionResult
+from cio.models.enums import (
+    ActivationRecommendation,
+    ConfidenceLevel,
+    HealthStatus,
+    RegimeFit,
+)
 
 if TYPE_CHECKING:
     from cio.core.context_builder import ContextBuilder
     from cio.core.evaluator_subscriber import EvaluatorSubscriber
     from cio.core.position_review_loop import PositionKey
     from cio.core.router import OutputRouter
-    from cio.models import DecisionResult, TriggerContext
+    from cio.models import TriggerContext
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +105,22 @@ def _breaker_seconds_from_env() -> float:
 
 
 CIO_ARBITER_BREAKER_SECONDS = _breaker_seconds_from_env()
+CIO_MAX_HOLD_EXIT_TOTAL = meter.create_counter(
+    "cio_max_hold_exit_total",
+    description="Close requests sent for positions held past their configured max_hold_hours",
+)
+
+
+def max_hold_enforce_enabled() -> bool:
+    """``CIO_MAX_HOLD_ENFORCE`` (default on). off/false/0/no means breaches are only logged."""
+    return os.getenv("CIO_MAX_HOLD_ENFORCE", "true").strip().lower() not in {
+        "0",
+        "false",
+        "off",
+        "no",
+    }
+
+
 CIO_ARBITER_BREAKER_OPEN_TOTAL = meter.create_counter(
     "cio_arbiter_breaker_open_total",
     description="Number of times the Redis arbiter circuit breaker opens",
@@ -253,6 +276,8 @@ class SignalArbiter:
                 trigger_type=TriggerType.SCHEDULED_REVIEW,
                 payload=payload,
             )
+            if await self._enforce_max_hold(key, context, correlation_id):
+                return
             decision = await self._enforcer.audit(context)
             await self._router.route(context, decision)
             logger.info(
@@ -270,6 +295,56 @@ class SignalArbiter:
                 exc,
                 extra={"correlation_id": correlation_id},
             )
+
+    async def _enforce_max_hold(
+        self, key: "PositionKey", context: "TriggerContext", correlation_id: str
+    ) -> bool:
+        """Close a position held past its strategy's CONFIGURED ``max_hold_hours`` through the normal EXIT_NOW
+        route (the trade engine's OCO-aware close). A strategy without a configured value is never touched: the
+        1 h code fallback is not a limit. Returns True when a close was requested."""
+        loop = getattr(self._router, "position_review_loop", None)
+        defaults = context.strategy_defaults
+        if (
+            not isinstance(loop, PositionReviewLoop)
+            or not defaults.available
+            or not defaults.max_hold_configured
+        ):
+            return False
+        enforce = max_hold_enforce_enabled()
+        due = loop.max_hold_breach(
+            key.strategy_id, defaults.max_hold_hours, enforce=enforce
+        )
+        if not due or self._router is None:
+            return False
+        decision = DecisionResult(
+            hard_blocked=False,
+            ev_passes=False,
+            cost_viable=False,
+            regime_confidence=ConfidenceLevel.LOW,
+            regime_fit=RegimeFit.NEUTRAL,
+            strategy_health=HealthStatus.HEALTHY,
+            activation_recommendation=ActivationRecommendation.RUN,
+            action=ActionType.EXIT_NOW,
+            justification=(
+                f"max_hold_exceeded: held past max_hold_hours={defaults.max_hold_hours:g}"
+            ),
+            thought_trace="MAX_HOLD",
+        )
+        try:
+            await self._router.route(context, decision)
+        except Exception:
+            # Nothing was sent: allow the next review to ask again.
+            loop.max_hold_release(due)
+            raise
+        CIO_MAX_HOLD_EXIT_TOTAL.add(1, {"strategy_id": key.strategy_id})
+        logger.info(
+            "max_hold_exceeded reason_code=max_hold_exceeded strategy=%s positions=%d max_hold_h=%g",
+            key.strategy_id,
+            len(due),
+            defaults.max_hold_hours,
+            extra={"correlation_id": correlation_id},
+        )
+        return True
 
     async def check(
         self,

@@ -132,6 +132,8 @@ class _Registration:
 
     registered_at: float
     filled: bool = False
+    # Wall-clock time the position was opened (the registration time, or the stored entry time when restored).
+    opened_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -224,6 +226,9 @@ class PositionReviewLoop:
         # The router registers every position this process opens, so only older ones are restored.
         self._created_at = datetime.now(UTC)
         self._restored: set[PositionKey] = set()
+        # Positions a max-hold close was requested for (never asked twice) or whose breach was only logged.
+        self._max_hold_requested: set[PositionKey] = set()
+        self._max_hold_noted: set[PositionKey] = set()
         _LOOPS.add(self)
         self._sync_gauge()
 
@@ -235,7 +240,11 @@ class PositionReviewLoop:
     # ----- registry -------------------------------------------------------
 
     def add_position(
-        self, strategy_id: str, position_id: str, symbol: Any = None
+        self,
+        strategy_id: str,
+        position_id: str,
+        symbol: Any = None,
+        opened_at: datetime | None = None,
     ) -> bool:
         """Register a position so the cadence tick fires re-evals on it. Idempotent: returns True only when it
         was not registered yet. When the registry is full the OLDEST registration is evicted (logged, counted).
@@ -260,7 +269,9 @@ class PositionReviewLoop:
                 oldest,
                 self._max_positions,
             )
-        self._positions[key] = _Registration(registered_at=self._clock())
+        self._positions[key] = _Registration(
+            registered_at=self._clock(), opened_at=opened_at or datetime.now(UTC)
+        )
         self._sync_gauge()
         logger.debug("position_review_loop.added position=%s", key)
         return True
@@ -272,6 +283,8 @@ class PositionReviewLoop:
         removed = self._positions.pop(key, None) is not None
         # Don't touch _inflight: the in-flight re-eval should complete naturally; its result is still useful for
         # audit even if the position has since closed.
+        self._max_hold_requested.discard(key)
+        self._max_hold_noted.discard(key)
         if removed:
             self._sync_gauge()
             logger.debug("position_review_loop.removed position=%s", key)
@@ -320,6 +333,46 @@ class PositionReviewLoop:
         """Snapshot of currently-registered positions (sorted for stability)."""
         return sorted(self._positions, key=lambda k: (k.strategy_id, k.position_id))
 
+    # ----- max hold -------------------------------------------------------
+
+    def max_hold_breach(
+        self, strategy_id: str, max_hold_hours: float, *, enforce: bool
+    ) -> list[PositionKey] | None:
+        """The positions of ``strategy_id`` to close now for being held past ``max_hold_hours``, else None.
+
+        The trade engine's exit_now closes EVERY open position of a strategy (the subject carries only the
+        strategy id), so a close is requested only when every registered position of the strategy is over age.
+        With ``enforce`` False the breach is logged once per position and nothing is requested. Positions that
+        already had a close requested are never returned again."""
+        keys = [k for k in self._positions if k.strategy_id == strategy_id]
+        if not keys or any(k in self._max_hold_requested for k in keys):
+            return None
+        now = datetime.now(UTC)
+        ages = {
+            k: (now - (self._positions[k].opened_at or now)).total_seconds() / 3600
+            for k in keys
+        }
+        if any(age < max_hold_hours for age in ages.values()):
+            return None
+        if not enforce:
+            for k in keys:
+                if k not in self._max_hold_noted:
+                    self._max_hold_noted.add(k)
+                    logger.info(
+                        "max_hold_exceeded.log_only position=%s age_h=%.1f max_hold_h=%.1f "
+                        "(CIO_MAX_HOLD_ENFORCE is off)",
+                        k,
+                        ages[k],
+                        max_hold_hours,
+                    )
+            return None
+        self._max_hold_requested.update(keys)
+        return keys
+
+    def max_hold_release(self, keys: Iterable[PositionKey]) -> None:
+        """A close request that was not sent may be asked for again."""
+        self._max_hold_requested.difference_update(keys)
+
     # ----- restore after a restart ----------------------------------------
 
     def restore(self, found: OpenPositions) -> int:
@@ -329,7 +382,10 @@ class PositionReviewLoop:
         # The newest that fit, added oldest first: the registry evicts in insertion order.
         for position in reversed(older[:room]):
             if self.add_position(
-                position.strategy_id, position.position_id, symbol=position.symbol
+                position.strategy_id,
+                position.position_id,
+                symbol=position.symbol,
+                opened_at=position.opened_at,
             ):
                 self.mark_filled(position.strategy_id, position.position_id)
                 self._restored.add(
