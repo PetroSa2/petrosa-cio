@@ -22,7 +22,11 @@ queueing an unbounded backlog when triggers arrive faster than they
 complete (a real failure mode: regime shifts can cluster).
 
 State is per-process and in-memory — same convention as
-:class:`cio.core.evaluator_subscriber.EvaluatorSubscriber`.
+:class:`cio.core.evaluator_subscriber.EvaluatorSubscriber`. With an
+``open_positions`` reader the loop restores the positions of the previous
+process at start. A restored position has the trade engine's id, which no close
+event carries as ``client_order_id``, so it is retired by reading the open
+positions again once per interval.
 """
 
 from __future__ import annotations
@@ -34,12 +38,14 @@ import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from opentelemetry.metrics import CallbackOptions, Observation
 from prometheus_client import Counter, Gauge
 
 from cio.core.metrics import meter
+from cio.core.open_positions import OpenPositions, OpenPositionsReader
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +61,8 @@ DEFAULT_MAX_POSITIONS = 200
 # A registration that has seen no fill event for this long is retired: the EXECUTE was dispatched but the order was
 # rejected, cancelled or lost before any fill, so no close event will ever retire it (labelled fallback, seconds).
 DEFAULT_UNFILLED_TTL_SECONDS = 900.0
+# The first wait after a failed read of the open positions. It doubles up to the review interval.
+RESTORE_RETRY_SECONDS = 5.0
 
 
 def unfilled_ttl_from_env() -> float:
@@ -189,6 +197,7 @@ class PositionReviewLoop:
         max_positions: int | None = None,
         unfilled_ttl_seconds: float | None = None,
         clock: Callable[[], float] | None = None,
+        open_positions: OpenPositionsReader | None = None,
     ) -> None:
         if interval_seconds <= 0:
             raise ValueError(f"interval_seconds must be > 0, got {interval_seconds!r}")
@@ -210,6 +219,11 @@ class PositionReviewLoop:
         self._inflight: set[PositionKey] = set()
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._open_positions = open_positions
+        self._restore_task: asyncio.Task[None] | None = None
+        # The router registers every position this process opens, so only older ones are restored.
+        self._created_at = datetime.now(UTC)
+        self._restored: set[PositionKey] = set()
         _LOOPS.add(self)
         self._sync_gauge()
 
@@ -306,6 +320,78 @@ class PositionReviewLoop:
         """Snapshot of currently-registered positions (sorted for stability)."""
         return sorted(self._positions, key=lambda k: (k.strategy_id, k.position_id))
 
+    # ----- restore after a restart ----------------------------------------
+
+    def restore(self, found: OpenPositions) -> int:
+        """Register the positions that were open before this process started. Never evicts a registration."""
+        older = [p for p in found.positions if p.opened_at < self._created_at]
+        room = max(0, self._max_positions - len(self._positions))
+        # The newest that fit, added oldest first: the registry evicts in insertion order.
+        for position in reversed(older[:room]):
+            if self.add_position(
+                position.strategy_id, position.position_id, symbol=position.symbol
+            ):
+                self.mark_filled(position.strategy_id, position.position_id)
+                self._restored.add(
+                    PositionKey(position.strategy_id, position.position_id)
+                )
+        over_capacity = len(older[room:])
+        log = logger.info if found.complete and not over_capacity else logger.warning
+        log(
+            "position_review_loop.restored count=%d unusable=%d opened_since_start=%d "
+            "over_capacity=%d complete=%s",
+            len(self._restored),
+            found.unusable,
+            len(found.positions) - len(older),
+            over_capacity,
+            found.complete,
+        )
+        return len(self._restored)
+
+    def retire_restored(self, found: OpenPositions) -> int:
+        """Retire the restored positions that are no longer open. A full page proves nothing about a missing one."""
+        if not found.complete:
+            logger.warning("position_review_loop.restored_not_checked reason=full_page")
+            return 0
+        closed = {k for k in self._restored if k.position_id not in found.ids}
+        for key in closed:
+            self.remove_position(key.strategy_id, key.position_id)
+        self._restored -= closed
+        if closed:
+            logger.info("position_review_loop.restored_closed count=%d", len(closed))
+        return len(closed)
+
+    async def _restore_loop(self, read: OpenPositionsReader) -> None:
+        """Restore once, with retries, then retire what closes. Ends when no restored position is left."""
+        restored = False
+        retry = RESTORE_RETRY_SECONDS
+        while not self._stop_event.is_set():
+            try:
+                found = await read()
+                if restored:
+                    self.retire_restored(found)
+                else:
+                    self.restore(found)
+                    restored = True
+                if not self._restored:
+                    return
+                delay, retry = self._interval, RESTORE_RETRY_SECONDS
+            except Exception as exc:  # noqa: BLE001 — never crash the loop
+                delay = min(retry, self._interval)
+                retry *= 2
+                logger.warning(
+                    "position_review_loop.open_positions_unavailable restored=%s retry_s=%.0f "
+                    "error=%s: %s",
+                    restored,
+                    delay,
+                    type(exc).__name__,
+                    exc,
+                )
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+            except TimeoutError:
+                pass
+
     # ----- task lifecycle -------------------------------------------------
 
     async def start(self) -> None:
@@ -314,11 +400,19 @@ class PositionReviewLoop:
             return
         self._stop_event.clear()
         self._task = asyncio.create_task(self._cadence_loop())
+        if self._open_positions is not None:
+            self._restore_task = asyncio.create_task(
+                self._restore_loop(self._open_positions)
+            )
         logger.info("position_review_loop.started interval=%.1fs", self._interval)
 
     async def stop(self) -> None:
         """Signal stop and wait for the cadence task to exit cleanly."""
         self._stop_event.set()
+        if self._restore_task is not None:
+            self._restore_task.cancel()
+            await asyncio.gather(self._restore_task, return_exceptions=True)
+            self._restore_task = None
         if self._task is not None:
             try:
                 await self._task

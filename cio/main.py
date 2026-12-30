@@ -48,6 +48,7 @@ from cio.core.listener import NATSListener, deployment_environment
 from cio.core.log_redaction import install_log_redaction, redact_url
 from cio.core.loop_watchdog import LoopWatchdog
 from cio.core.metrics import observe_redis_operation
+from cio.core.open_positions import open_positions_reader
 from cio.core.orchestrator import Orchestrator
 from cio.core.position_review_loop import (
     DEFAULT_REEVAL_INTERVAL_SECONDS,
@@ -580,6 +581,12 @@ async def main():
         position_review_loop = PositionReviewLoop(
             runner=arbiter.run_scheduled_review,
             interval_seconds=reeval_interval,
+            # A dry run opens no positions, so it must not review those of production.
+            open_positions=(
+                None
+                if os.getenv("DRY_RUN", "false").lower() == "true"
+                else open_positions_reader(builder.client, data_manager_url)
+            ),
         )
         # The router registers a position with the loop only when an EXECUTE is
         # dispatched (OutputRouter._register_executed_position).
