@@ -266,6 +266,11 @@ _PORTFOLIO_FETCH_RETRY_BACKOFF_S = float(
 _PORTFOLIO_CONNECT_RETRY_BUDGET_S = float(
     os.getenv("CIO_PORTFOLIO_CONNECT_RETRY_BUDGET_S", "75")
 )
+#: A connect retry this early is normal while tradeengine rolls out, so it is logged at INFO; a
+#: retry that is still failing after it is a WARNING. Changes the log level only.
+_PORTFOLIO_CONNECT_RETRY_QUIET_S = float(
+    os.getenv("CIO_PORTFOLIO_CONNECT_RETRY_QUIET_S", "30")
+)
 _PORTFOLIO_FETCH_RETRY_BACKOFF_CAP_S = 5.0
 #: Labelled fallback: tradeengine's default ``max_signal_age_seconds`` (a signal older than this is stale).
 _SIGNAL_MAX_AGE_S = float(os.getenv("CIO_SIGNAL_MAX_AGE_S", "300"))
@@ -1739,7 +1744,10 @@ class ContextBuilder:
                     deadline_hit = deadline_bound
                     break
                 if attempt < _PORTFOLIO_FETCH_MAX_RETRIES:
-                    logger.warning(
+                    logger.log(
+                        logging.INFO
+                        if elapsed < _PORTFOLIO_CONNECT_RETRY_QUIET_S
+                        else logging.WARNING,
                         "PORTFOLIO_FETCH_CONNECT_RETRY attempt=%d/%d elapsed_s=%.1f "
                         "budget_s=%.0f endpoint=%s exc_type=%s detail=%s",
                         attempt + 1,
