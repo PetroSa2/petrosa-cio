@@ -9,7 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from cio.core.arbiter import SignalArbiter
-from cio.core.position_review_loop import PositionKey, PositionReviewLoop
+from cio.core.position_review_loop import (
+    MAX_HOLD_CLAIM_TIMEOUT_SECONDS,
+    PositionKey,
+    PositionReviewLoop,
+)
 from cio.core.router import OutputRouter
 from cio.models import TriggerContext
 from cio.models.context import StrategyDefaults
@@ -297,3 +301,42 @@ async def test_capability_is_read_again_after_ten_minutes():
     await _review(arbiter, "P2")
     assert len(_exits(router, enforcer)) == 2  # read again: no capability, no close
     assert arbiter._context_builder.client.get.await_count == 2
+
+
+def test_claim_expires_after_timeout_when_no_close_came():
+    now = [1000.0]
+    loop = PositionReviewLoop(
+        runner=AsyncMock(), interval_seconds=60, clock=lambda: now[0]
+    )
+    key = PositionKey(STRATEGY, "P0")
+    loop.add_position(key.strategy_id, key.position_id)
+    assert loop.max_hold_claim(key)
+    loop._max_hold_sent = 0  # a new cycle
+    now[0] += MAX_HOLD_CLAIM_TIMEOUT_SECONDS - 1
+    assert not loop.max_hold_claim(key)  # still inside the timeout: no second order
+    now[0] += 1
+    assert loop.max_hold_claim(key)  # timed out and still open: asked again
+    assert not loop.max_hold_claim(key)
+
+
+def test_expired_reclaim_still_obeys_closes_per_cycle_limit():
+    now = [0.0]
+    loop = PositionReviewLoop(
+        runner=AsyncMock(), interval_seconds=60, clock=lambda: now[0]
+    )
+    keys = [PositionKey(STRATEGY, f"P{i}") for i in range(8)]
+    for k in keys:
+        loop.add_position(k.strategy_id, k.position_id)
+    assert sum(loop.max_hold_claim(k) for k in keys) == 5
+    loop._max_hold_sent = 0
+    now[0] += MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+    assert sum(loop.max_hold_claim(k) for k in keys) == 5
+
+
+def test_claim_cleared_by_close_event_is_not_kept():
+    loop = PositionReviewLoop(runner=AsyncMock(), interval_seconds=60)
+    key = PositionKey(STRATEGY, "P0")
+    loop.add_position(key.strategy_id, key.position_id)
+    assert loop.max_hold_claim(key)
+    loop.remove_position(key.strategy_id, key.position_id)
+    assert key not in loop._max_hold_requested

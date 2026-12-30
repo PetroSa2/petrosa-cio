@@ -75,6 +75,8 @@ def unfilled_ttl_from_env() -> float:
 
 
 DEFAULT_MAX_HOLD_CLOSES_PER_CYCLE = 5
+# A max-hold close request that got no close event within this many seconds is asked again.
+MAX_HOLD_CLAIM_TIMEOUT_SECONDS = 600.0
 
 
 def max_hold_closes_per_cycle() -> int:
@@ -239,7 +241,9 @@ class PositionReviewLoop:
         self._created_at = datetime.now(UTC)
         self._restored: set[PositionKey] = set()
         # Positions a max-hold close was requested for (never asked twice) or whose breach was only logged.
-        self._max_hold_requested: set[PositionKey] = set()
+        self._max_hold_requested: dict[
+            PositionKey, float
+        ] = {}  # key -> clock() of the request
         self._max_hold_noted: set[PositionKey] = set()
         self._max_hold_sent = 0  # close requests since the last cadence tick
         _LOOPS.add(self)
@@ -296,7 +300,7 @@ class PositionReviewLoop:
         removed = self._positions.pop(key, None) is not None
         # Don't touch _inflight: the in-flight re-eval should complete naturally; its result is still useful for
         # audit even if the position has since closed.
-        self._max_hold_requested.discard(key)
+        self._max_hold_requested.pop(key, None)
         self._max_hold_noted.discard(key)
         if removed:
             self._sync_gauge()
@@ -370,21 +374,26 @@ class PositionReviewLoop:
         )
 
     def max_hold_claim(self, key: PositionKey) -> bool:
-        """Take the right to ask for the close of ``key``: True once per position, and only while this cycle
-        has closes left (``CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE``, default 5). A position that gets False is asked
-        again in a later cycle."""
-        if key in self._max_hold_requested or key not in self._positions:
+        """Take the right to ask for the close of ``key``: True once per position per
+        ``MAX_HOLD_CLAIM_TIMEOUT_SECONDS`` (a close event or a failed publish clears the claim sooner), and only
+        while this cycle has closes left (``CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE``, default 5). A position that gets
+        False is asked again in a later cycle; one whose close never came is asked again after the timeout."""
+        if key not in self._positions:
+            return False
+        now = self._clock()
+        asked = self._max_hold_requested.get(key)
+        if asked is not None and now - asked < MAX_HOLD_CLAIM_TIMEOUT_SECONDS:
             return False
         if self._max_hold_sent >= max_hold_closes_per_cycle():
             return False
-        self._max_hold_requested.add(key)
+        self._max_hold_requested[key] = now
         self._max_hold_sent += 1
         return True
 
     def max_hold_release(self, key: PositionKey) -> None:
         """A close request that was not sent may be asked for again."""
         if key in self._max_hold_requested:
-            self._max_hold_requested.discard(key)
+            del self._max_hold_requested[key]
             self._max_hold_sent = max(0, self._max_hold_sent - 1)
 
     # ----- restore after a restart ----------------------------------------
