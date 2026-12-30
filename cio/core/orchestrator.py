@@ -23,6 +23,7 @@ from cio.core.metrics import meter
 from cio.core.net_ev import gate_enforced, prefilter_mode
 from cio.core.portfolio_tracker import PortfolioTracker
 from cio.core.portfolio_tracker import portfolio_tracker as _default_portfolio_tracker
+from cio.core.regime_policy import regime_availability
 from cio.core.spend_tracker import LlmSpendTracker
 from cio.models import (
     SAFE_DECISION_RESULT,
@@ -411,6 +412,44 @@ class Orchestrator:
                         "calibrated_size_usd": calibrated_result.kelly_position_usd,
                     },
                 )
+            # petrosa-cio#507: a position review whose own regime is unavailable (missing, low confidence, stale or
+            # undated) ends here, before any LLM call and before an admission is recorded. For an entry such a
+            # regime means probe size; a review has nothing to size, and reviews share the LLM account with live
+            # signals. The deterministic bypass calls no LLM and is unchanged.
+            if (
+                self.use_llm_reasoning
+                and context.trigger_type == TriggerType.SCHEDULED_REVIEW
+                and not code_result.hard_blocked
+            ):
+                review_regime = regime_availability(context.regime)
+                if not review_regime.available:
+                    detail = (
+                        f"REVIEW_REGIME_UNAVAILABLE: {review_regime.reason}; "
+                        "review skipped before the LLM"
+                    )
+                    logger.info(
+                        detail,
+                        extra={
+                            "correlation_id": context.correlation_id,
+                            "strategy_id": context.strategy_id,
+                            "regime_reason": review_regime.reason,
+                            "regime_confidence": review_regime.confidence_value,
+                        },
+                    )
+                    return DecisionResult(
+                        hard_blocked=False,
+                        ev_passes=False,
+                        cost_viable=False,
+                        regime_confidence=context.regime.regime_confidence,
+                        regime_fit=RegimeFit.NEUTRAL,
+                        strategy_health=HealthStatus.HEALTHY,
+                        activation_recommendation=ActivationRecommendation.RUN,
+                        computed_position_size_usd=0.0,
+                        action=ActionType.SKIP,
+                        drawdown=code_result.drawdown,
+                        justification=detail,
+                        thought_trace="REVIEW_REGIME_UNAVAILABLE",
+                    )
             # Cost-share pre-filter (petrosa-cio#296, rule 19), before any LLM call and before the
             # admission is recorded: skip when c/S > p_ref (R + 1) - 1. Log-only by default.
             gate = code_result.net_ev_gate

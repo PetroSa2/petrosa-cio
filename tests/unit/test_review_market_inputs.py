@@ -13,8 +13,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from cio.clients.llm_client import MockLLMClient
 from cio.core.arbiter import SignalArbiter
 from cio.core.context_builder import ContextBuilder
+from cio.core.orchestrator import Orchestrator
+from cio.core.portfolio_tracker import PortfolioTracker
 from cio.core.position_review_loop import PositionKey, PositionReviewLoop
 from cio.core.router import OutputRouter
 from cio.models import (
@@ -69,8 +72,9 @@ def _regime_body(symbol: str, *, age_s: float = 60, **data: Any) -> dict[str, An
 class _Upstream:
     """data-manager and tradeengine behind one transport; records every request."""
 
-    def __init__(self, regime: Any) -> None:
+    def __init__(self, regime: Any, state: dict[str, Any] | None = None) -> None:
         self.regime = regime
+        self.state = state
         self.requests: list[httpx.URL] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -79,6 +83,8 @@ class _Upstream:
             if isinstance(self.regime, Exception):
                 raise self.regime
             return httpx.Response(200, json=self.regime)
+        if request.url.path == "/state" and self.state is not None:
+            return httpx.Response(200, json=self.state)
         return httpx.Response(404, json={"detail": "not stored"})
 
     def pairs(self) -> list[str]:
@@ -267,3 +273,109 @@ def test_the_symbol_is_not_part_of_the_position_identity():
     assert loop.add_position("s", "p") is False
     assert loop.mark_filled("s", "p") is True
     assert loop.remove_position("s", "p") is True
+
+
+# --- the LLM is shared with live signals: which reviews may call it -----------------------------------------
+
+
+def _healthy_state() -> dict[str, Any]:
+    """tradeengine ``/state`` with nothing near a limit, so only the regime decides."""
+    return {
+        "portfolio": {
+            "gross_exposure": 0.1,
+            "same_asset_pct": 0.0,
+            "open_positions_count": 1,
+            "net_notional_by_symbol": {},
+        },
+        "risk_limits": {
+            "max_drawdown_pct": 0.2,
+            "max_orders_global": 50,
+            "max_orders_per_symbol": 5,
+            "max_position_size_usd": 1000.0,
+        },
+        "env_stats": {
+            "global_drawdown_pct": 0.0,
+            "open_orders_global": 0,
+            "open_orders_symbol": 0,
+            "available_capital_usd": 5000.0,
+        },
+        "drawdown": {"from_peak_pct": 0.0, "equity_now": 5000.0, "equity_peak": 5000.0},
+    }
+
+
+def _balanced(symbol: str, **data: Any) -> dict[str, Any]:
+    """A confident regime that blocks nothing."""
+    return _regime_body(
+        symbol, **{"regime": "balanced_market", "confidence": "0.85", **data}
+    )
+
+
+async def _decide(
+    regime: Any, monkeypatch: Any, trigger: TriggerType = TriggerType.SCHEDULED_REVIEW
+) -> tuple[DecisionResult, int, Any]:
+    """(decision, LLM calls, portfolio tracker) for a review with this regime, through the real orchestrator."""
+    monkeypatch.setenv("NURSE_USE_LLM_REASONING", "true")
+    context = await _review(_Upstream(regime, _healthy_state()))
+    context = context.model_copy(update={"trigger_type": trigger})
+    client = MockLLMClient()
+    tracker = MagicMock(wraps=PortfolioTracker())
+    orchestrator = Orchestrator(llm_client=client, portfolio_tracker=tracker)
+    with patch.object(client, "complete", wraps=client.complete) as complete:
+        decision = await orchestrator.run(context)
+    return decision, complete.await_count, tracker
+
+
+UNAVAILABLE = [
+    pytest.param(
+        _regime_body("ETHUSDT", confidence="0.62"), "regime_low_confidence", id="low"
+    ),
+    pytest.param(
+        {**_regime_body("SOLUSDT"), "data": None}, "regime_missing", id="no-data"
+    ),
+    pytest.param(httpx.ReadError("reset"), "regime_missing", id="fetch-error"),
+    pytest.param(_balanced("ETHUSDT", age_s=2 * 3600), "regime_stale", id="stale"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("regime", "reason"), UNAVAILABLE)
+async def test_a_review_without_a_trusted_regime_makes_no_llm_call(
+    caplog, monkeypatch, regime, reason
+):
+    caplog.set_level(logging.INFO)
+    decision, calls, tracker = await _decide(regime, monkeypatch)
+    assert calls == 0
+    assert decision.action == ActionType.SKIP
+    assert decision.justification == (
+        f"REVIEW_REGIME_UNAVAILABLE: {reason}; review skipped before the LLM"
+    )
+    assert decision.computed_position_size_usd == 0.0
+    assert decision.drawdown is not None  # the drawdown record is kept, as on a block
+    tracker.record_admit.assert_not_called()
+    lines = [r for r in caplog.records if "REVIEW_REGIME_UNAVAILABLE" in r.getMessage()]
+    assert len(lines) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_review_in_a_blocking_regime_is_still_blocked_without_the_llm(
+    monkeypatch,
+):
+    decision, calls, _ = await _decide(_regime_body("ETHUSDT"), monkeypatch)
+    assert calls == 0
+    assert decision.action == ActionType.BLOCK
+    assert "regime_block: CHOPPY" in str(decision.hard_block_reason)
+
+
+@pytest.mark.asyncio
+async def test_a_review_with_a_trusted_regime_still_reaches_the_llm(monkeypatch):
+    _, calls, _ = await _decide(_balanced("ETHUSDT"), monkeypatch)
+    assert calls == 2  # strategy assessor and action classifier, as before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("regime", "reason"), UNAVAILABLE)
+async def test_a_live_signal_without_a_trusted_regime_still_reaches_the_llm(
+    monkeypatch, regime, reason
+):
+    _, calls, _ = await _decide(regime, monkeypatch, TriggerType.TRADE_INTENT)
+    assert calls == 2, reason
