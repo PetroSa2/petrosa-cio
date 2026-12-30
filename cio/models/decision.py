@@ -90,6 +90,9 @@ class DecisionResult(BaseModel):
     # dashboard can group refusals without parsing `hard_block_reason`.
     rejection_source: RejectionSource | None = None
     concentration_cap: dict[str, object] | None = None
+    # The position an EXIT_NOW is for (max-hold close). Not part of the model dump: the router adds it to the
+    # exit_now message only, so every other subject is unchanged.
+    position_id: str | None = Field(default=None, exclude=True)
 
 
 # SAFE_DEFAULTS: Authoritative source for parse failure fallbacks
