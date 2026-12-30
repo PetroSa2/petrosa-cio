@@ -105,6 +105,8 @@ def _breaker_seconds_from_env() -> float:
 
 
 CIO_ARBITER_BREAKER_SECONDS = _breaker_seconds_from_env()
+_TE_EXIT_CAPABILITY = "exit_now_by_position_id"
+_TE_CAPABILITY_RECHECK_SECONDS = 60.0
 CIO_MAX_HOLD_EXIT_TOTAL = meter.create_counter(
     "cio_max_hold_exit_total",
     description="Close requests sent for positions held past their configured max_hold_hours",
@@ -177,6 +179,8 @@ class SignalArbiter:
         self._enforcer = enforcer
         self._router = router
 
+        self._te_exit_supported = False
+        self._te_exit_checked_at = -_TE_CAPABILITY_RECHECK_SECONDS
         self._breaker_open_until: float | None = None
         self._breaker_seconds = CIO_ARBITER_BREAKER_SECONDS
         self._clock: Callable[[], float] = time.monotonic
@@ -296,12 +300,39 @@ class SignalArbiter:
                 extra={"correlation_id": correlation_id},
             )
 
+    async def _exit_by_position_supported(self) -> bool:
+        """True when the trade engine advertises ``exit_now_by_position_id`` (petrosa-tradeengine#1001).
+
+        Without it an EXIT_NOW closes every position of the strategy, so no max-hold close may be sent. A positive
+        answer is kept; a negative or failed one is asked again after 60 s."""
+        now = time.monotonic()
+        if self._te_exit_supported:
+            return True
+        if now - self._te_exit_checked_at < _TE_CAPABILITY_RECHECK_SECONDS:
+            return False
+        self._te_exit_checked_at = now
+        builder = self._context_builder
+        try:
+            response = await builder.client.get(f"{builder.tradeengine_url}/")  # type: ignore[union-attr]
+            response.raise_for_status()
+            caps = response.json().get("capabilities") or []
+            self._te_exit_supported = _TE_EXIT_CAPABILITY in caps
+        except Exception as exc:  # noqa: BLE001 - unknown means not supported
+            logger.warning("max_hold.capability_check_failed error=%s", exc)
+            return False
+        if not self._te_exit_supported:
+            logger.warning(
+                "max_hold.not_enforced reason=tradeengine_lacks_%s (deploy it first)",
+                _TE_EXIT_CAPABILITY,
+            )
+        return self._te_exit_supported
+
     async def _enforce_max_hold(
         self, key: "PositionKey", context: "TriggerContext", correlation_id: str
     ) -> bool:
-        """Close a position held past its strategy's CONFIGURED ``max_hold_hours`` through the normal EXIT_NOW
-        route (the trade engine's OCO-aware close). A strategy without a configured value is never touched: the
-        1 h code fallback is not a limit. Returns True when a close was requested."""
+        """Close ONE position held past its strategy's CONFIGURED ``max_hold_hours``: a normal EXIT_NOW that names
+        the position, so the trade engine closes only that one (OCO-aware close). A strategy without a configured
+        value is never touched: the 1 h code fallback is not a limit. Returns True when a close was requested."""
         loop = getattr(self._router, "position_review_loop", None)
         defaults = context.strategy_defaults
         if (
@@ -310,11 +341,15 @@ class SignalArbiter:
             or not defaults.max_hold_configured
         ):
             return False
-        enforce = max_hold_enforce_enabled()
-        due = loop.max_hold_breach(
-            key.strategy_id, defaults.max_hold_hours, enforce=enforce
-        )
-        if not due or self._router is None:
+        age_h = loop.max_hold_age_hours(key)
+        if age_h is None or age_h < defaults.max_hold_hours:
+            return False
+        if not max_hold_enforce_enabled():
+            loop.max_hold_log_only(key, age_h, defaults.max_hold_hours)
+            return False
+        if self._router is None or not await self._exit_by_position_supported():
+            return False
+        if not loop.max_hold_claim(key):
             return False
         decision = DecisionResult(
             hard_blocked=False,
@@ -326,21 +361,22 @@ class SignalArbiter:
             activation_recommendation=ActivationRecommendation.RUN,
             action=ActionType.EXIT_NOW,
             justification=(
-                f"max_hold_exceeded: held past max_hold_hours={defaults.max_hold_hours:g}"
+                f"max_hold_exceeded: held {age_h:.1f} h, max_hold_hours={defaults.max_hold_hours:g}"
             ),
             thought_trace="MAX_HOLD",
+            position_id=key.position_id,
         )
         try:
             await self._router.route(context, decision)
         except Exception:
             # Nothing was sent: allow the next review to ask again.
-            loop.max_hold_release(due)
+            loop.max_hold_release(key)
             raise
         CIO_MAX_HOLD_EXIT_TOTAL.add(1, {"strategy_id": key.strategy_id})
         logger.info(
-            "max_hold_exceeded reason_code=max_hold_exceeded strategy=%s positions=%d max_hold_h=%g",
-            key.strategy_id,
-            len(due),
+            "max_hold_exceeded reason_code=max_hold_exceeded position=%s age_h=%.1f max_hold_h=%g",
+            key,
+            age_h,
             defaults.max_hold_hours,
             extra={"correlation_id": correlation_id},
         )

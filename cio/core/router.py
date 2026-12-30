@@ -1190,10 +1190,16 @@ class OutputRouter:
             # each subject into a Binance order modification / market exit /
             # partial-close. The producer side is owned here; the consumer
             # handlers in tradeengine are the AC5.c follow-up child ticket.
+            body = decision.model_dump_json()
+            if action == ActionType.EXIT_NOW and decision.position_id:
+                # Names the position, so the trade engine closes only that one (petrosa-tradeengine#1001).
+                body = json.dumps(
+                    {**json.loads(body), "position_id": decision.position_id}
+                )
             dispatch_tasks_data.append(
                 (
                     f"cio.position.{action.value}.{strategy_id}",
-                    decision.model_dump_json().encode(),
+                    body.encode(),
                 )
             )
         elif action == ActionType.FAIL_SAFE:

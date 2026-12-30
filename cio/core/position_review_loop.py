@@ -74,6 +74,18 @@ def unfilled_ttl_from_env() -> float:
     return value if value > 0 else DEFAULT_UNFILLED_TTL_SECONDS
 
 
+DEFAULT_MAX_HOLD_CLOSES_PER_CYCLE = 5
+
+
+def max_hold_closes_per_cycle() -> int:
+    """``CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE`` (default 5): most max-hold close requests per review cycle."""
+    try:
+        value = int(os.environ["CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE"])
+    except (KeyError, ValueError):
+        return DEFAULT_MAX_HOLD_CLOSES_PER_CYCLE
+    return value if value > 0 else DEFAULT_MAX_HOLD_CLOSES_PER_CYCLE
+
+
 def max_positions_from_env() -> int:
     """``CIO_REVIEW_LOOP_MAX_POSITIONS`` (default 200); an unreadable or non-positive value is the default."""
     try:
@@ -229,6 +241,7 @@ class PositionReviewLoop:
         # Positions a max-hold close was requested for (never asked twice) or whose breach was only logged.
         self._max_hold_requested: set[PositionKey] = set()
         self._max_hold_noted: set[PositionKey] = set()
+        self._max_hold_sent = 0  # close requests since the last cadence tick
         _LOOPS.add(self)
         self._sync_gauge()
 
@@ -335,43 +348,44 @@ class PositionReviewLoop:
 
     # ----- max hold -------------------------------------------------------
 
-    def max_hold_breach(
-        self, strategy_id: str, max_hold_hours: float, *, enforce: bool
-    ) -> list[PositionKey] | None:
-        """The positions of ``strategy_id`` to close now for being held past ``max_hold_hours``, else None.
+    def max_hold_age_hours(self, key: PositionKey) -> float | None:
+        """Hours since the position was opened, or None when it is not registered."""
+        reg = self._positions.get(key)
+        if reg is None or reg.opened_at is None:
+            return None
+        return (datetime.now(UTC) - reg.opened_at).total_seconds() / 3600
 
-        The trade engine's exit_now closes EVERY open position of a strategy (the subject carries only the
-        strategy id), so a close is requested only when every registered position of the strategy is over age.
-        With ``enforce`` False the breach is logged once per position and nothing is requested. Positions that
-        already had a close requested are never returned again."""
-        keys = [k for k in self._positions if k.strategy_id == strategy_id]
-        if not keys or any(k in self._max_hold_requested for k in keys):
-            return None
-        now = datetime.now(UTC)
-        ages = {
-            k: (now - (self._positions[k].opened_at or now)).total_seconds() / 3600
-            for k in keys
-        }
-        if any(age < max_hold_hours for age in ages.values()):
-            return None
-        if not enforce:
-            for k in keys:
-                if k not in self._max_hold_noted:
-                    self._max_hold_noted.add(k)
-                    logger.info(
-                        "max_hold_exceeded.log_only position=%s age_h=%.1f max_hold_h=%.1f "
-                        "(CIO_MAX_HOLD_ENFORCE is off)",
-                        k,
-                        ages[k],
-                        max_hold_hours,
-                    )
-            return None
-        self._max_hold_requested.update(keys)
-        return keys
+    def max_hold_log_only(
+        self, key: PositionKey, age_h: float, max_hold_hours: float
+    ) -> None:
+        """Log a breach once per position when enforcement is off."""
+        if key in self._max_hold_noted:
+            return
+        self._max_hold_noted.add(key)
+        logger.info(
+            "max_hold_exceeded.log_only position=%s age_h=%.1f max_hold_h=%.1f (not enforced)",
+            key,
+            age_h,
+            max_hold_hours,
+        )
 
-    def max_hold_release(self, keys: Iterable[PositionKey]) -> None:
+    def max_hold_claim(self, key: PositionKey) -> bool:
+        """Take the right to ask for the close of ``key``: True once per position, and only while this cycle
+        has closes left (``CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE``, default 5). A position that gets False is asked
+        again in a later cycle."""
+        if key in self._max_hold_requested or key not in self._positions:
+            return False
+        if self._max_hold_sent >= max_hold_closes_per_cycle():
+            return False
+        self._max_hold_requested.add(key)
+        self._max_hold_sent += 1
+        return True
+
+    def max_hold_release(self, key: PositionKey) -> None:
         """A close request that was not sent may be asked for again."""
-        self._max_hold_requested.difference_update(keys)
+        if key in self._max_hold_requested:
+            self._max_hold_requested.discard(key)
+            self._max_hold_sent = max(0, self._max_hold_sent - 1)
 
     # ----- restore after a restart ----------------------------------------
 
@@ -507,6 +521,7 @@ class PositionReviewLoop:
             # Snapshot the active set so a concurrent add/remove during the
             # iteration doesn't surprise us.
             self.expire_unfilled()
+            self._max_hold_sent = 0
             for key in list(self._positions):
                 await self._fire_once(
                     key, source=SOURCE_CADENCE, reason="scheduled_review_cadence"
