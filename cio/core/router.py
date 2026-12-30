@@ -447,7 +447,7 @@ class OutputRouter:
             extra={"correlation_id": context.correlation_id},
         )
 
-    async def route(self, context: TriggerContext, decision: DecisionResult) -> None:
+    async def route(self, context: TriggerContext, decision: DecisionResult) -> bool:
         """
         Routes the decision following the T-Junction logic:
         1. Legacy Path -> Translated Signal -> signals.trading (Only for EXECUTE)
@@ -655,7 +655,7 @@ class OutputRouter:
                         "queue_id": authority_pending.queue_id,
                     },
                 )
-                return
+                return True
             if authority_decision.was_disabled:
                 action = authority_decision.action
                 authority_was_disabled = True
@@ -968,7 +968,7 @@ class OutputRouter:
                             e,
                             extra={"correlation_id": correlation_id},
                         )
-                        return
+                        return True
                 else:
                     payload = {
                         "parameters": {"enabled": False},
@@ -1319,6 +1319,17 @@ class OutputRouter:
             audit_task, *nats_publish_tasks, return_exceptions=True
         )
 
+        # A failed publish on an in-position subject (exit_now, scale_out, modify_stops) is reported to the caller.
+        position_publish_failed = (
+            not is_dry_run
+            and len(results) == len(dispatch_tasks_data) + 1
+            and any(
+                subject.startswith("cio.position.")
+                and isinstance(results[index + 1], Exception)
+                for index, (subject, _) in enumerate(dispatch_tasks_data)
+            )
+        )
+
         # Check for gathered errors
         for res in results:
             if isinstance(res, Exception):
@@ -1476,6 +1487,8 @@ class OutputRouter:
                 subject=cio_action_subject(action_value, strategy_id),
                 payload=alert_payload,
             )
+
+        return not position_publish_failed
 
         # petrosa-cio#215: `cio.context.gap.<surface>` used to be published here
         # per P1.4-AC2.b (#132) on the (incorrect) claim that "data-manager's

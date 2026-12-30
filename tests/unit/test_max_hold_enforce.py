@@ -1,5 +1,6 @@
 """petrosa-cio#520: a position held past its strategy's CONFIGURED max_hold_hours gets its own EXIT_NOW."""
 
+import asyncio
 import json
 import os
 from datetime import UTC, datetime, timedelta
@@ -212,3 +213,87 @@ async def test_exit_now_message_carries_the_id_only_when_set(position_id):
     assert body.get("position_id") == position_id
     # the audit copy and every other dump never carry it
     assert "position_id" not in json.loads(_decision("POS-9").model_dump_json())
+
+
+@pytest.mark.asyncio
+async def test_restored_position_ages_from_its_stored_entry_time():
+    from cio.core.open_positions import OpenPosition, OpenPositions
+
+    loop = PositionReviewLoop(runner=AsyncMock())
+    entry = datetime.now(UTC) - timedelta(hours=100)
+    loop.restore(
+        OpenPositions(
+            positions=[OpenPosition(STRATEGY, "R1", "BTCUSDT", entry)],
+            ids=frozenset({"R1"}),
+            unusable=0,
+            complete=True,
+        )
+    )
+    age = loop.max_hold_age_hours(PositionKey(STRATEGY, "R1"))
+    assert age is not None
+    assert 99.9 < age < 100.1  # not ~0 h, the time of the restart
+
+
+@pytest.mark.asyncio
+async def test_closes_per_cycle_limit_resets_on_every_cycle():
+    loop = PositionReviewLoop(runner=AsyncMock(), interval_seconds=0.05)
+    keys = [PositionKey(STRATEGY, f"P{i}") for i in range(10)]
+    for k in keys:
+        loop.add_position(k.strategy_id, k.position_id)
+    first = [k for k in keys if loop.max_hold_claim(k)]
+    assert len(first) == 5  # cycle 1: the default limit
+    assert not any(loop.max_hold_claim(k) for k in keys if k not in first)
+    await loop.start()
+    await asyncio.sleep(0.2)  # at least one cadence tick
+    await loop.stop()
+    second = [k for k in keys if k not in first and loop.max_hold_claim(k)]
+    assert len(second) == 5  # cycle 2: the next five
+
+
+@pytest.mark.asyncio
+async def test_failed_publish_is_reported_by_route_and_asked_again():
+    nc = AsyncMock()
+    nc.publish.side_effect = RuntimeError("nats down")
+    router = OutputRouter(
+        nats_client=nc, vector_client=AsyncMock(), ta_bot_url="http://ta-bot"
+    )
+    ctx = MagicMock(spec=TriggerContext)
+    ctx.strategy_id = STRATEGY
+    ctx.decision_id = "d1"
+    ctx.correlation_id = "c1"
+    ctx.trigger_payload = {"symbol": "BTCUSDT"}
+    with patch.dict(os.environ, {"DRY_RUN": "false"}):
+        assert await router.route(ctx, _decision("P0")) is False
+    nc.publish.side_effect = None
+    with patch.dict(os.environ, {"DRY_RUN": "false"}):
+        assert await router.route(ctx, _decision("P0")) is True
+
+
+@pytest.mark.asyncio
+async def test_enforcer_releases_a_close_whose_publish_failed():
+    arbiter, loop, router, enforcer = _setup(66.0, [144.0])
+    router.route.side_effect = [False, True, None]
+    await _review(arbiter)
+    await _review(arbiter)
+    assert len(_exits(router, enforcer)) == 2  # asked again after the failed publish
+    await _review(arbiter)
+    assert len(_exits(router, enforcer)) == 2  # once sent, never again
+
+
+@pytest.mark.asyncio
+async def test_capability_is_read_again_after_ten_minutes():
+    # A trade engine rolled back to a version without the capability must stop the closes.
+    arbiter, _loop, router, enforcer = _setup(66.0, [144.0, 144.0, 144.0])
+    now = [1000.0]
+    arbiter._clock = lambda: now[0]
+    caps = arbiter._context_builder.client.get.return_value.json
+    await _review(arbiter, "P0")
+    assert len(_exits(router, enforcer)) == 1
+    caps.return_value = {"capabilities": []}  # rollback
+    now[0] += 599
+    await _review(arbiter, "P1")
+    assert len(_exits(router, enforcer)) == 2  # still the cached answer
+    now[0] += 2  # past 10 min
+    await _review(arbiter, "P2")
+    assert len(_exits(router, enforcer)) == 2  # read again: no capability, no close
+    assert arbiter._context_builder.client.get.await_count == 2

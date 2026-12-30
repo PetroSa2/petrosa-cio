@@ -107,6 +107,7 @@ def _breaker_seconds_from_env() -> float:
 CIO_ARBITER_BREAKER_SECONDS = _breaker_seconds_from_env()
 _TE_EXIT_CAPABILITY = "exit_now_by_position_id"
 _TE_CAPABILITY_RECHECK_SECONDS = 60.0
+_TE_CAPABILITY_POSITIVE_TTL_SECONDS = 600.0
 CIO_MAX_HOLD_EXIT_TOTAL = meter.create_counter(
     "cio_max_hold_exit_total",
     description="Close requests sent for positions held past their configured max_hold_hours",
@@ -180,7 +181,7 @@ class SignalArbiter:
         self._router = router
 
         self._te_exit_supported = False
-        self._te_exit_checked_at = -_TE_CAPABILITY_RECHECK_SECONDS
+        self._te_exit_checked_at = -math.inf
         self._breaker_open_until: float | None = None
         self._breaker_seconds = CIO_ARBITER_BREAKER_SECONDS
         self._clock: Callable[[], float] = time.monotonic
@@ -304,13 +305,19 @@ class SignalArbiter:
         """True when the trade engine advertises ``exit_now_by_position_id`` (petrosa-tradeengine#1001).
 
         Without it an EXIT_NOW closes every position of the strategy, so no max-hold close may be sent. A positive
-        answer is kept; a negative or failed one is asked again after 60 s."""
-        now = time.monotonic()
-        if self._te_exit_supported:
-            return True
-        if now - self._te_exit_checked_at < _TE_CAPABILITY_RECHECK_SECONDS:
-            return False
+        answer is asked again after 10 min (a trade engine rollback stops the closes); a negative or failed one
+        after 60 s."""
+        now = self._clock()
+        recheck = (
+            _TE_CAPABILITY_POSITIVE_TTL_SECONDS
+            if self._te_exit_supported
+            else _TE_CAPABILITY_RECHECK_SECONDS
+        )
+        if now - self._te_exit_checked_at < recheck:
+            return self._te_exit_supported
         self._te_exit_checked_at = now
+        # Until the answer is read again nothing is sent: a rolled-back trade engine stops the closes.
+        self._te_exit_supported = False
         builder = self._context_builder
         try:
             response = await builder.client.get(f"{builder.tradeengine_url}/")  # type: ignore[union-attr]
@@ -367,11 +374,20 @@ class SignalArbiter:
             position_id=key.position_id,
         )
         try:
-            await self._router.route(context, decision)
+            sent = await self._router.route(context, decision)
         except Exception:
             # Nothing was sent: allow the next review to ask again.
             loop.max_hold_release(key)
             raise
+        # route() swallows a failed NATS publish and reports it by this return value.
+        if sent is False:
+            loop.max_hold_release(key)
+            logger.warning(
+                "max_hold_exceeded.not_sent position=%s (publish failed; asked again next cycle)",
+                key,
+                extra={"correlation_id": correlation_id},
+            )
+            return False
         CIO_MAX_HOLD_EXIT_TOTAL.add(1, {"strategy_id": key.strategy_id})
         logger.info(
             "max_hold_exceeded reason_code=max_hold_exceeded position=%s age_h=%.1f max_hold_h=%g",
