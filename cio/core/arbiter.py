@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 from cio.core.cache import AsyncRedisCache, CacheUnavailable
 from cio.core.evaluator_subscriber import PAUSE_GUARD_SUBSYSTEMS
 from cio.core.metrics import meter
+from cio.core.position_review_loop import REVIEW_SYMBOL_KEY
 from cio.models import TriggerType
 
 if TYPE_CHECKING:
@@ -242,6 +243,9 @@ class SignalArbiter:
             "position_id": key.position_id,
             "reeval_reason": reason,
         }
+        if key.symbol:
+            # Not ``symbol``: the router reads that key as "this decision may trade", and a review must not.
+            payload[REVIEW_SYMBOL_KEY] = key.symbol
         try:
             context = await self._context_builder.build(
                 correlation_id=correlation_id,

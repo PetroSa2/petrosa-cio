@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import os
 import time
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from cio.core.http_transport import ReadRetryTransport
 from cio.core.internal_headers import internal_headers
 from cio.core.metrics import REPORT_AGE, REPORT_REFRESH
 from cio.core.order_levels import carried_order_distances
+from cio.core.position_review_loop import REVIEW_SYMBOL_KEY
 from cio.core.report_freshness import (
     backoff_seconds,
     computed_at_of,
@@ -84,6 +86,84 @@ _DEFAULT_SIGNAL_SUMMARY = "Manual trigger"
 _DEFAULT_VOLATILITY_PERCENTILE = 0.5
 _DEFAULT_TREND_STRENGTH = 0.0
 _DEFAULT_PRICE_ACTION = "Neutral"
+
+
+#: The absolute rate of change (percent) at which data-manager calls a trend; it maps to a strength of 0.5.
+_TREND_RATE_OF_CHANGE_PCT = 2.0
+
+_TREND_DIRECTION_TO_PRICE_ACTION = {
+    "bullish": "Bullish",
+    "bearish": "Bearish",
+    "neutral": "Neutral",
+}
+
+
+def _finite(raw: Any) -> float | None:
+    """``raw`` as a finite float, or None."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def review_market_data(symbol: str, regime: Any) -> dict[str, Any]:
+    """The market-data block of a position review, from the measurements behind the fetched regime.
+
+    Only what was measured is filled; a missing measurement keeps its field out, so ``_build_market_signals``
+    reports it as a placeholder. No price is included: data-manager's regime has none.
+
+    ``volatility_percentile`` is the annualized volatility placed between data-manager's own low (0) and high
+    (1) thresholds. ``trend_strength`` is signed, -1 to 1, with 0.5 at the rate of change that counts as a trend.
+    """
+    from cio.core.regime_policy import regime_availability
+
+    inputs = regime.inputs
+    if not isinstance(inputs, dict):
+        return {}
+    # Old or undated measurements are not the market now. A low-confidence regime is still a measurement.
+    state = regime_availability(regime)
+    if state.age_seconds is None or state.age_seconds > state.stale_after_seconds:
+        return {}
+    data: dict[str, Any] = {}
+    facts: list[str] = []
+
+    volatility = _finite(inputs.get("annualized_volatility"))
+    if volatility is not None:
+        facts.append(f"annualized volatility {volatility:.1%}")
+        thresholds = inputs.get("thresholds")
+        thresholds = thresholds if isinstance(thresholds, dict) else {}
+        low, high = (
+            _finite(thresholds.get("vol_low")),
+            _finite(thresholds.get("vol_high")),
+        )
+        if low is not None and high is not None and high > low:
+            position = (volatility - low) / (high - low)
+            data["volatility_percentile"] = round(min(1.0, max(0.0, position)), 4)
+
+    change = _finite(inputs.get("rate_of_change"))
+    if change is not None:
+        facts.append(f"rate of change {change:+.2f}%")
+        strength = change / (2 * _TREND_RATE_OF_CHANGE_PCT)
+        data["trend_strength"] = round(min(1.0, max(-1.0, strength)), 4)
+        price_action = _TREND_DIRECTION_TO_PRICE_ACTION.get(
+            str(regime.trend_direction).lower()
+        )
+        if price_action is not None:
+            data["price_action_character"] = price_action
+
+    volume = _finite(inputs.get("volume_spike_ratio"))
+    if volume is not None:
+        facts.append(f"volume {volume:.2f}x baseline")
+
+    if facts:
+        data["signal_summary"] = (
+            f"Position review on {symbol}: {regime.data_manager_regime} regime, "
+            + ", ".join(facts)
+        )
+    return data
 
 
 def _derive_signal_summary(
@@ -406,6 +486,9 @@ class ContextBuilder:
             },
         )
         symbol = payload.get("symbol", "BTCUSDT")
+        # A position review reads the regime of its own market. Everything else keeps using ``symbol``, so the
+        # portfolio and risk inputs of a review are unchanged.
+        review_symbol = payload.get(REVIEW_SYMBOL_KEY)
         # petrosa-cio#212: the raw payload value may be a human display name
         # ("Spread Liquidity Monitor" instead of "spread_liquidity") — the
         # routing path already normalizes via the same resolver
@@ -436,7 +519,10 @@ class ContextBuilder:
         provenance: dict[str, str | bool] = {}
         fetch_tasks = [
             self._fetch_regime(
-                symbol, correlation_id, gaps=gaps, availability=availability
+                review_symbol or symbol,
+                correlation_id,
+                gaps=gaps,
+                availability=availability,
             ),
             self._fetch_portfolio_and_risk(
                 symbol,
@@ -521,7 +607,15 @@ class ContextBuilder:
         if defaults.leverage is not None and defaults.leverage >= 1:
             recommended_leverage = int(round(defaults.leverage))
 
-        market_signals = self._build_market_signals(payload, correlation_id, gaps=gaps)
+        signal_source = payload
+        if review_symbol and "market_data" not in payload:
+            signal_source = {
+                **payload,
+                "market_data": review_market_data(review_symbol, regime),
+            }
+        market_signals = self._build_market_signals(
+            signal_source, correlation_id, gaps=gaps
+        )
         availability["market_signals"] = not market_signals.is_placeholder
         self._record_level_gaps(
             defaults,

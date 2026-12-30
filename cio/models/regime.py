@@ -1,5 +1,6 @@
 import os
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -62,6 +63,9 @@ class RegimeAPIData(BaseModel):
     volume_level: str
     trend_direction: str
     confidence: str | float  # Support both string and float from API
+    # The measurements behind the classification (petrosa-data-manager#534); None for older observations.
+    # Untyped on purpose: a malformed block must not turn a valid regime into a fetch failure.
+    inputs: Any = None
 
 
 class RegimeAPIMetadata(BaseModel):
@@ -97,6 +101,10 @@ class RegimeResult(BaseModel):
     computed_at: datetime | None = None
     # The numeric confidence data-manager reported (None when it did not come from data-manager).
     confidence_value: float | None = None
+    # The measurements data-manager classified from and its trend direction. Internal: excluded from dumps, so
+    # prompts and audit records keep their shape.
+    inputs: Any = Field(default=None, exclude=True, repr=False)
+    trend_direction: str | None = Field(default=None, exclude=True, repr=False)
     primary_signal: str = Field(
         ..., description="The main data point that drove this classification"
     )
@@ -159,6 +167,8 @@ class RegimeResult(BaseModel):
             data_manager_regime=api_regime.value,
             confidence_value=conf_float,
             computed_at=response.metadata.timestamp if response.metadata else None,
+            inputs=api_data.inputs,
+            trend_direction=api_data.trend_direction,
             thought_trace=(
                 f"Mapped {api_regime} (conf={conf_float}) to {internal_regime}/{confidence.value}."
             ),

@@ -322,7 +322,9 @@ class OutputRouter:
                 extra={"correlation_id": correlation_id},
             )
             return
-        loop.add_position(context.strategy_id, position_id)
+        loop.add_position(
+            context.strategy_id, position_id, symbol=_decision_symbol(context)
+        )
 
     async def close(self) -> None:
         """Closes internal resources."""
