@@ -33,7 +33,7 @@ import os
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from opentelemetry.metrics import CallbackOptions, Observation
@@ -132,10 +132,16 @@ class PositionKey:
 
     strategy_id: str
     position_id: str
+    # What the position trades, when known. Not part of the identity: close and fill events name only the ids.
+    symbol: str | None = field(default=None, compare=False)
 
     def __str__(self) -> str:  # pragma: no cover — debug only
         return f"{self.strategy_id}:{self.position_id}"
 
+
+#: The review payload's key for the market of the position. Kept apart from ``symbol``, which marks a payload the
+#: router may trade on.
+REVIEW_SYMBOL_KEY = "review_symbol"
 
 # Source labels for the Prometheus counter and audit logs.
 SOURCE_CADENCE = "cadence"
@@ -214,10 +220,17 @@ class PositionReviewLoop:
 
     # ----- registry -------------------------------------------------------
 
-    def add_position(self, strategy_id: str, position_id: str) -> bool:
+    def add_position(
+        self, strategy_id: str, position_id: str, symbol: Any = None
+    ) -> bool:
         """Register a position so the cadence tick fires re-evals on it. Idempotent: returns True only when it
-        was not registered yet. When the registry is full the OLDEST registration is evicted (logged, counted)."""
-        key = PositionKey(strategy_id=strategy_id, position_id=position_id)
+        was not registered yet. When the registry is full the OLDEST registration is evicted (logged, counted).
+        ``symbol`` lets the review read the market of the position; without it the review has no market inputs."""
+        key = PositionKey(
+            strategy_id=strategy_id,
+            position_id=position_id,
+            symbol=symbol if isinstance(symbol, str) and symbol else None,
+        )
         if key in self._positions:
             return False
         while len(self._positions) >= self._max_positions:
@@ -322,7 +335,9 @@ class PositionReviewLoop:
         Returns ``True`` if the runner was invoked; ``False`` if the
         trigger was dropped by backpressure (AC7.c).
         """
-        return await self._fire_once(key, source=SOURCE_EVENT, reason=reason)
+        # An event names only the ids; the registered key also knows the symbol.
+        registered = next((k for k in self._positions if k == key), key)
+        return await self._fire_once(registered, source=SOURCE_EVENT, reason=reason)
 
     # ----- internals ------------------------------------------------------
 
