@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from test_posterior_sizing_297 import _rounds
 from test_regime_policy_294 import _context as regime_context
 from test_regime_policy_294 import _regime
 
+from cio.core.confidence_calibration import ConfidenceCalibrationService
 from cio.core.orchestrator import Orchestrator
 from cio.models import DecisionResult, RegimeEnum, TriggerContext
 
@@ -34,7 +36,9 @@ def _decide(
     ):
         strategy.return_value.assess = AsyncMock(return_value=MagicMock())
         classifier.return_value.classify = AsyncMock(return_value=MagicMock())
-        orchestrator = Orchestrator(calibration_service=_Calibration())
+        orchestrator = Orchestrator(
+            calibration_service=cast(ConfidenceCalibrationService, _Calibration())
+        )
         return asyncio.run(orchestrator.run(context))
 
 
@@ -51,7 +55,7 @@ def test_a_regime_block_is_logged_once_at_info(monkeypatch, caplog):
     decision = _decide(context, monkeypatch, caplog)
 
     assert decision.hard_blocked is True
-    assert decision.hard_block_reason.startswith("regime_block: CHOPPY")
+    assert (decision.hard_block_reason or "").startswith("regime_block: CHOPPY")
     assert _levels(caplog, "HARD BLOCK", "hard block") == [logging.INFO]
     assert "Reason: regime_block: CHOPPY" in caplog.text
 
