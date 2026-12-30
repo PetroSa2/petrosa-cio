@@ -24,7 +24,9 @@ Covers:
     timeout-budget precedent.
 """
 
-from unittest.mock import AsyncMock
+import logging
+from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -560,3 +562,112 @@ async def test_a_fresh_signal_keeps_the_full_retry_budget(fake_portfolio_retry_c
     assert portfolio.open_positions_count == 2 and gaps == []
 
     await builder.close()
+
+
+# --- quiet connect retries during a tradeengine rollout ---------------------------------------
+
+
+async def _fetch_with_te_down_for(
+    down_s: float, clock: Any, caplog: Any, budget_s: float | None = None
+) -> tuple[Any, list[tuple[int, float]], list[Any], int]:
+    """Fetch while tradeengine refuses connections for ``down_s`` seconds of the fake clock.
+
+    Returns the portfolio, (level, elapsed_s) of each retry line, the other WARNING+ records and
+    the number of HTTP attempts.
+    """
+    caplog.set_level(logging.DEBUG, logger="cio.core.context_builder")
+    builder = _make_builder()
+
+    async def get(url: Any) -> Any:
+        if clock[0] < down_s:
+            raise httpx.ConnectError("All connection attempts failed")
+        return _success_response()
+
+    with patch.object(builder.client, "get", AsyncMock(side_effect=get)) as mocked:
+        portfolio, _risk, _env = await builder._fetch_portfolio_and_risk(
+            "BTCUSDT", "cid-quiet", freshness_budget_s=budget_s
+        )
+        attempts = mocked.await_count
+    await builder.close()
+    records = [r for r in caplog.records if r.name == "cio.core.context_builder"]
+    is_retry = [
+        r.getMessage().startswith("PORTFOLIO_FETCH_CONNECT_RETRY") for r in records
+    ]
+    retries = [
+        (r.levelno, float(r.getMessage().split("elapsed_s=")[1].split()[0]))
+        for r, retry in zip(records, is_retry, strict=True)
+        if retry
+    ]
+    others = [
+        r
+        for r, retry in zip(records, is_retry, strict=True)
+        if not retry and r.levelno >= logging.WARNING
+    ]
+    return portfolio, retries, others, attempts
+
+
+@pytest.mark.asyncio
+async def test_a_short_rollout_gap_logs_no_warning(
+    caplog: Any, fake_portfolio_retry_clock: Any
+) -> None:
+    """The 2026-12-30 08:53Z rollout: retries 1 to 5 in about 4 s, then a normal answer."""
+    portfolio, retries, others, attempts = await _fetch_with_te_down_for(
+        4.0, fake_portfolio_retry_clock, caplog
+    )
+
+    assert portfolio.gross_exposure == 0.2
+    assert attempts == 6
+    assert [level for level, _elapsed in retries] == [logging.INFO] * 5
+    assert others == []
+
+
+@pytest.mark.asyncio
+async def test_a_retry_still_failing_after_the_quiet_window_is_a_warning(
+    caplog: Any, fake_portfolio_retry_clock: Any
+) -> None:
+    portfolio, retries, _others, _attempts = await _fetch_with_te_down_for(
+        60.0, fake_portfolio_retry_clock, caplog
+    )
+
+    assert portfolio.gross_exposure == 0.2
+    early = [level for level, elapsed in retries if elapsed < 30.0]
+    late = [level for level, elapsed in retries if elapsed >= 30.0]
+    assert early == [logging.INFO] * 10
+    assert late == [logging.WARNING] * 6
+
+
+@pytest.mark.asyncio
+async def test_the_quiet_window_does_not_change_the_retries_or_the_final_error(
+    caplog: Any, fake_portfolio_retry_clock: Any
+) -> None:
+    runs = []
+    for quiet_s in (0.0, 30.0):
+        caplog.clear()
+        fake_portfolio_retry_clock[0] = 0.0
+        with patch.object(
+            context_builder_module, "_PORTFOLIO_CONNECT_RETRY_QUIET_S", quiet_s
+        ):
+            portfolio, retries, others, attempts = await _fetch_with_te_down_for(
+                1e9, fake_portfolio_retry_clock, caplog
+            )
+        assert portfolio.open_positions_count == 999  # the fail-safe block
+        assert [(r.levelno, r.getMessage().split(":")[0]) for r in others] == [
+            (logging.ERROR, "Failed to fetch portfolio/risk")
+        ]
+        runs.append((attempts, [elapsed for _level, elapsed in retries]))
+    assert runs[0] == runs[1]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_inside_the_quiet_window_still_ends_in_an_error(
+    caplog: Any, fake_portfolio_retry_clock: Any
+) -> None:
+    """A signal with 10 s left is blocked while every retry was quiet: the ERROR must remain."""
+    portfolio, retries, others, _attempts = await _fetch_with_te_down_for(
+        1e9, fake_portfolio_retry_clock, caplog, budget_s=10.0
+    )
+
+    assert portfolio.open_positions_count == 999
+    assert retries and {level for level, _elapsed in retries} == {logging.INFO}
+    assert [r.levelno for r in others] == [logging.ERROR]
+    assert others[0].getMessage().startswith("PORTFOLIO_FETCH_SIGNAL_DEADLINE")
