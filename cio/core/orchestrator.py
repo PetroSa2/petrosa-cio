@@ -16,7 +16,7 @@ from cio.core.confidence_calibration import (
     effective_confidence,
 )
 from cio.core.context_gate import apply_context_gate
-from cio.core.engine import CodeEngine
+from cio.core.engine import REGIME_HARD_BLOCKS, CodeEngine
 from cio.core.leverage_arbiter import arbitrate_leverage
 from cio.core.llm_fallback import llm_fallback_mode
 from cio.core.metrics import meter
@@ -454,6 +454,18 @@ class Orchestrator:
             # admission is recorded: skip when c/S > p_ref (R + 1) - 1. Log-only by default.
             gate = code_result.net_ev_gate
             if (
+                isinstance(gate, NetEvGate)
+                and gate.integrity is not None
+                and code_result.sizing is not None
+            ):
+                # Expected and handled (sized at the probe), and it repeats on every review (#515).
+                logger.info(
+                    "DATA_INTEGRITY strategy=%s %s",
+                    context.strategy_id,
+                    gate.integrity.model_dump_json(),
+                    extra={"correlation_id": context.correlation_id},
+                )
+            if (
                 self.use_llm_reasoning
                 and not code_result.hard_blocked
                 and isinstance(gate, NetEvGate)
@@ -596,7 +608,10 @@ class Orchestrator:
                 return _fallback_decision
 
             if code_result.hard_blocked:
-                logger.warning(
+                # A regime block is an expected decision; the other blocks are limits or faults (#515).
+                expected = code_result.block_reason in REGIME_HARD_BLOCKS.values()
+                logger.log(
+                    logging.INFO if expected else logging.WARNING,
                     f"⛔ HARD BLOCK DETECTED | Reason: {code_result.block_reason}",
                     extra={
                         "correlation_id": context.correlation_id,
