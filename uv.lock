@@ -2303,7 +2303,7 @@ wheels = [
 
 [[package]]
 name = "petrosa-otel"
-version = "1.2.1"
+version = "1.2.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api" },
@@ -2314,9 +2314,9 @@ dependencies = [
     { name = "opentelemetry-instrumentation-urllib3" },
     { name = "opentelemetry-sdk" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/52/94/7757d0ad1d59dc1b88f48253de3a8fddeb509120301f9cb0abbf0768dfab/petrosa_otel-1.2.1.tar.gz", hash = "sha256:04a5241e32490d6ace7da427c5c9bfe58539e80b26aabe4d0a0a50e926583a1c", size = 52239, upload-time = "2026-09-29T21:43:21.018Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/29/7f/cb741ab8ba236d2f31f59ea5d4715356e37eadfa3133efc2490c028b38ca/petrosa_otel-1.2.2.tar.gz", hash = "sha256:d136d3f71ec82e61ca0cf69b022b0d4571a4bcad383cf7594379e48ab308e96f", size = 53232, upload-time = "2026-12-08T06:17:44.307Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d0/0e/47a816063611d4945a38b7120cb693d9961621cbc29bc34de2a1425ee76d/petrosa_otel-1.2.1-py3-none-any.whl", hash = "sha256:02ac35fa74a4f03bcb51163c6599153fee7b34d5edc5b663840435f5b447d7e9", size = 34982, upload-time = "2026-09-29T21:43:19.879Z" },
+    { url = "https://files.pythonhosted.org/packages/05/a7/34d8ab4e5415baee16343f837e3360623a56d5700c62a795513df1424270/petrosa_otel-1.2.2-py3-none-any.whl", hash = "sha256:a6ccd01190ca74a10a2568e874aa87f57174954a5180b904b797044be0deaeda", size = 35321, upload-time = "2026-12-08T06:17:43.384Z" },
 ]
 
 [package.optional-dependencies]
