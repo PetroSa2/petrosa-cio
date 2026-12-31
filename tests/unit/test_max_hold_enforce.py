@@ -340,3 +340,8 @@ def test_claim_cleared_by_close_event_is_not_kept():
     assert loop.max_hold_claim(key)
     loop.remove_position(key.strategy_id, key.position_id)
     assert key not in loop._max_hold_requested
+
+
+def test_claim_refused_for_unregistered_position():
+    loop = PositionReviewLoop(runner=AsyncMock(), interval_seconds=60)
+    assert not loop.max_hold_claim(PositionKey(STRATEGY, "NOPE"))
