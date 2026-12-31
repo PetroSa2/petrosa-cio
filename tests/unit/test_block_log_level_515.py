@@ -13,6 +13,7 @@ from test_regime_policy_294 import _context as regime_context
 from test_regime_policy_294 import _regime
 
 from cio.core.confidence_calibration import ConfidenceCalibrationService
+from cio.core.engine import REGIME_HARD_BLOCKS
 from cio.core.orchestrator import Orchestrator
 from cio.models import DecisionResult, RegimeEnum, TriggerContext, TriggerType
 
@@ -26,10 +27,14 @@ def _decide(
     context: TriggerContext,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    mode: str = "log_only",
+    mode: str | None = "log_only",
 ) -> DecisionResult:
-    """Run the real engine. In ``log_only``, the default, it runs twice per decision."""
-    monkeypatch.setenv("CIO_CALIBRATION_MODE", mode)
+    """Run the real engine. In ``log_only``, the default, it runs twice per decision.
+
+    A ``mode`` of None means no calibration service: one run, never calibrated.
+    """
+    monkeypatch.setenv("CIO_CALIBRATION_MODE", mode or "log_only")
+    calibration = cast(ConfidenceCalibrationService, _Calibration()) if mode else None
     with (
         patch("cio.core.orchestrator.StrategyAssessor") as strategy,
         patch("cio.core.orchestrator.ActionClassifier") as classifier,
@@ -37,9 +42,7 @@ def _decide(
     ):
         strategy.return_value.assess = AsyncMock(return_value=MagicMock())
         classifier.return_value.classify = AsyncMock(return_value=MagicMock())
-        orchestrator = Orchestrator(
-            calibration_service=cast(ConfidenceCalibrationService, _Calibration())
-        )
+        orchestrator = Orchestrator(calibration_service=calibration)
         return asyncio.run(orchestrator.run(context))
 
 
@@ -51,14 +54,15 @@ def _levels(caplog: pytest.LogCaptureFixture, *texts: str) -> list[int]:
     ]
 
 
-def test_a_regime_block_is_logged_once_at_info(monkeypatch, caplog):
-    context = regime_context(_regime(kind=RegimeEnum.CHOPPY, age=timedelta(minutes=2)))
+@pytest.mark.parametrize("kind", [RegimeEnum.CHOPPY, RegimeEnum.CAPITULATION])
+def test_a_regime_block_is_logged_once_at_info(kind, monkeypatch, caplog):
+    context = regime_context(_regime(kind=kind, age=timedelta(minutes=2)))
     decision = _decide(context, monkeypatch, caplog)
 
     assert decision.hard_blocked is True
-    assert (decision.hard_block_reason or "").startswith("regime_block: CHOPPY")
+    assert decision.hard_block_reason == REGIME_HARD_BLOCKS[kind]
     assert _levels(caplog, "HARD BLOCK", "hard block") == [logging.INFO]
-    assert "Reason: regime_block: CHOPPY" in caplog.text
+    assert f"Reason: {REGIME_HARD_BLOCKS[kind]}" in caplog.text
 
 
 def test_a_data_integrity_flag_is_logged_once_at_info(monkeypatch, caplog):
@@ -75,7 +79,7 @@ def test_a_data_integrity_flag_is_logged_once_at_info(monkeypatch, caplog):
     assert _levels(caplog, "DATA_INTEGRITY") == [logging.INFO]
 
 
-@pytest.mark.parametrize("mode", ["off", "log_only", "enforce"])
+@pytest.mark.parametrize("mode", [None, "log_only", "enforce"])
 def test_a_review_skipped_on_a_stale_regime_still_logs_the_flag(
     mode, monkeypatch, caplog
 ):
