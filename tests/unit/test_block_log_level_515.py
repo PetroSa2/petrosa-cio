@@ -14,7 +14,7 @@ from test_regime_policy_294 import _regime
 
 from cio.core.confidence_calibration import ConfidenceCalibrationService
 from cio.core.orchestrator import Orchestrator
-from cio.models import DecisionResult, RegimeEnum, TriggerContext
+from cio.models import DecisionResult, RegimeEnum, TriggerContext, TriggerType
 
 
 class _Calibration:
@@ -26,9 +26,10 @@ def _decide(
     context: TriggerContext,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    mode: str = "log_only",
 ) -> DecisionResult:
     """Run the real engine. In ``log_only``, the default, it runs twice per decision."""
-    monkeypatch.setenv("CIO_CALIBRATION_MODE", "log_only")
+    monkeypatch.setenv("CIO_CALIBRATION_MODE", mode)
     with (
         patch("cio.core.orchestrator.StrategyAssessor") as strategy,
         patch("cio.core.orchestrator.ActionClassifier") as classifier,
@@ -72,6 +73,44 @@ def test_a_data_integrity_flag_is_logged_once_at_info(monkeypatch, caplog):
     _decide(context, monkeypatch, caplog)
 
     assert _levels(caplog, "DATA_INTEGRITY") == [logging.INFO]
+
+
+@pytest.mark.parametrize("mode", ["off", "log_only", "enforce"])
+def test_a_review_skipped_on_a_stale_regime_still_logs_the_flag(
+    mode, monkeypatch, caplog
+):
+    context = sizing_context(
+        wins=180,
+        losses=20,
+        rounds=_rounds(
+            oldest_open_round_opened_at=datetime.now(UTC) - timedelta(days=3),
+            median_holding_seconds=4 * 3600,
+        ),
+    ).model_copy(
+        update={
+            "trigger_type": TriggerType.SCHEDULED_REVIEW,
+            "regime": _regime(age=timedelta(days=1)),
+        }
+    )
+    decision = _decide(context, monkeypatch, caplog, mode)
+
+    assert decision.thought_trace == "REVIEW_REGIME_UNAVAILABLE"
+    assert _levels(caplog, "DATA_INTEGRITY") == [logging.INFO]
+
+
+def test_a_flag_on_a_decision_that_sized_nothing_is_not_logged(monkeypatch, caplog):
+    """Without a win rate there is no size, so the flag changed nothing."""
+    context = sizing_context(
+        wins=0,
+        losses=0,
+        rounds=_rounds(
+            oldest_open_round_opened_at=datetime.now(UTC) - timedelta(days=3),
+            median_holding_seconds=4 * 3600,
+        ),
+    )
+    _decide(context, monkeypatch, caplog)
+
+    assert _levels(caplog, "DATA_INTEGRITY") == []
 
 
 def test_a_risk_limit_block_stays_a_warning(monkeypatch, caplog):

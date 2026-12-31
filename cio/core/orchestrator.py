@@ -412,6 +412,19 @@ class Orchestrator:
                         "calibrated_size_usd": calibrated_result.kelly_position_usd,
                     },
                 )
+            gate = code_result.net_ev_gate
+            if (
+                isinstance(gate, NetEvGate)
+                and gate.integrity is not None
+                and code_result.sizing is not None
+            ):
+                # Expected and handled (sized at the probe), and it repeats on every review (#515).
+                logger.info(
+                    "DATA_INTEGRITY strategy=%s %s",
+                    context.strategy_id,
+                    gate.integrity.model_dump_json(),
+                    extra={"correlation_id": context.correlation_id},
+                )
             # petrosa-cio#507: a position review whose own regime is unavailable (missing, low confidence, stale or
             # undated) ends here, before any LLM call and before an admission is recorded. For an entry such a
             # regime means probe size; a review has nothing to size, and reviews share the LLM account with live
@@ -452,19 +465,6 @@ class Orchestrator:
                     )
             # Cost-share pre-filter (petrosa-cio#296, rule 19), before any LLM call and before the
             # admission is recorded: skip when c/S > p_ref (R + 1) - 1. Log-only by default.
-            gate = code_result.net_ev_gate
-            if (
-                isinstance(gate, NetEvGate)
-                and gate.integrity is not None
-                and code_result.sizing is not None
-            ):
-                # Expected and handled (sized at the probe), and it repeats on every review (#515).
-                logger.info(
-                    "DATA_INTEGRITY strategy=%s %s",
-                    context.strategy_id,
-                    gate.integrity.model_dump_json(),
-                    extra={"correlation_id": context.correlation_id},
-                )
             if (
                 self.use_llm_reasoning
                 and not code_result.hard_blocked
