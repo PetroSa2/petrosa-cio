@@ -84,7 +84,11 @@ def open_positions_reader(
         return OpenPositions(
             positions=parsed,
             ids=frozenset(
-                _text(r.get("position_id")) for r in rows if isinstance(r, dict)
+                _text(r.get(field))
+                for r in rows
+                if isinstance(r, dict)
+                for field in ("position_id", "strategy_position_id", "client_order_id")
+                if _text(r.get(field))
             ),
             unusable=len(rows) - len(parsed),
             complete=len(rows) < PAGE_LIMIT,

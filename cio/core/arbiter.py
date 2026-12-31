@@ -350,13 +350,14 @@ class SignalArbiter:
             return False
         age_h = loop.max_hold_age_hours(key)
         if age_h is None or age_h < defaults.max_hold_hours:
+            loop.max_hold_forget(key)
             return False
         if not max_hold_enforce_enabled():
             loop.max_hold_log_only(key, age_h, defaults.max_hold_hours)
             return False
         if self._router is None or not await self._exit_by_position_supported():
             return False
-        if not loop.max_hold_claim(key):
+        if not await loop.max_hold_try_claim(key):
             return False
         decision = DecisionResult(
             hard_blocked=False,
