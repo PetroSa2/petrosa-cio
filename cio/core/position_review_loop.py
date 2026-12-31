@@ -262,6 +262,9 @@ class PositionReviewLoop:
         self._max_hold_noted: set[PositionKey] = set()
         self._max_hold_sent = 0  # close requests since the last cadence tick
         self._max_hold_retries: set[PositionKey] = set()  # repeats among them
+        # Claims looked at this cycle and the last: only these compete for the repeat slots.
+        self._max_hold_seen: set[PositionKey] = set()
+        self._max_hold_seen_before: set[PositionKey] = set()
         self._max_hold_tries: dict[
             PositionKey, int
         ] = {}  # requests per position, for the backoff
@@ -396,10 +399,36 @@ class PositionReviewLoop:
             max_hold_hours,
         )
 
+    def _max_hold_new_cycle(self) -> None:
+        self._max_hold_sent = 0
+        self._max_hold_retries.clear()
+        self._max_hold_seen_before, self._max_hold_seen = self._max_hold_seen, set()
+
+    def _max_hold_repeat_slot(self, key: PositionKey) -> bool:
+        """A repeat needs a free slot and must be among the oldest-asked timed-out claims that are being reviewed
+        (a claim nobody reviews, for example a trade engine without the capability, takes no place)."""
+        limit = max_hold_closes_per_cycle()
+        quota = max(1, limit // 2)
+        if self._max_hold_sent >= limit or len(self._max_hold_retries) >= quota:
+            return False
+        asked = (self._max_hold_requested[key], key.position_id)
+        older = sum(
+            1
+            for k, t in self._max_hold_requested.items()
+            if k != key
+            and (k in self._max_hold_seen or k in self._max_hold_seen_before)
+            and self._max_hold_timed_out(k)
+            and (t, k.position_id) < asked
+            and k not in self._max_hold_retries
+        )
+        return older < quota
+
     def _max_hold_clear(self, key: PositionKey) -> None:
         self._max_hold_requested.pop(key, None)
         self._max_hold_tries.pop(key, None)
         self._max_hold_retries.discard(key)
+        self._max_hold_seen.discard(key)
+        self._max_hold_seen_before.discard(key)
 
     def _max_hold_wait(self, key: PositionKey) -> float:
         """Seconds a request stays unrepeated: the timeout, doubled for every earlier repeat, up to the cap."""
@@ -420,15 +449,16 @@ class PositionReviewLoop:
         ``MAX_HOLD_CLAIM_BACKOFF_CAP_SECONDS``) may use at most half the slots, so repeats never starve positions
         never asked. A close event or a failed publish clears the claim. Claims are independent: none blocks
         another. A position that gets False is asked again in a later cycle.
-        shortcut: slots go in review order, not oldest first; the backoff gives every claim a turn."""
+        Repeat slots go to the oldest-asked claims that are being reviewed."""
         if key not in self._positions:
             return False
         limit = max_hold_closes_per_cycle()
         repeat = key in self._max_hold_requested
         if repeat:
+            self._max_hold_seen.add(key)
             if not self._max_hold_timed_out(key) or not max_hold_retry_enabled():
                 return False
-            if len(self._max_hold_retries) >= max(1, limit // 2):
+            if not self._max_hold_repeat_slot(key):
                 return False
         if self._max_hold_sent >= limit:
             return False
@@ -464,10 +494,8 @@ class PositionReviewLoop:
         shortcut: only a restored position is retired on its absence, since only its id is the store's id;
         upgrade when the store keeps the id CIO gave the intent."""
         if self._max_hold_timed_out(key):
-            limit = max_hold_closes_per_cycle()
-            if self._max_hold_sent >= limit or len(self._max_hold_retries) >= max(
-                1, limit // 2
-            ):
+            self._max_hold_seen.add(key)
+            if not self._max_hold_repeat_slot(key):
                 return False  # no slot for a repeat: read nothing
             if await self._max_hold_retry_allowed(key):
                 return self.max_hold_claim(key)
@@ -621,8 +649,7 @@ class PositionReviewLoop:
             # Snapshot the active set so a concurrent add/remove during the
             # iteration doesn't surprise us.
             self.expire_unfilled()
-            self._max_hold_sent = 0
-            self._max_hold_retries.clear()
+            self._max_hold_new_cycle()
             for key in list(self._positions):
                 await self._fire_once(
                     key, source=SOURCE_CADENCE, reason="scheduled_review_cadence"

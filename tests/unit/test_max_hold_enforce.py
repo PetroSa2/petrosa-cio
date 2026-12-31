@@ -583,8 +583,7 @@ async def test_dead_claim_and_raised_max_hold_do_not_block_an_open_newer_claim()
 
 
 def _new_cycle(loop):
-    loop._max_hold_sent = 0
-    loop._max_hold_retries.clear()
+    loop._max_hold_new_cycle()
 
 
 @pytest.mark.asyncio
@@ -609,6 +608,9 @@ async def test_every_open_position_is_sent_at_least_once_despite_repeats():
         now[0] += 300.0
     assert len(sent) == 40
     assert max(sent.values()) <= 7  # waits 600, 1200, 2400, then 3600 s
+    assert (
+        max(sent.values()) - min(sent.values()) <= 3
+    )  # the spread: fair, not first in order
 
 
 def test_repeats_never_take_more_than_half_the_slots():
@@ -671,3 +673,25 @@ async def test_repeat_quota_is_renewed_on_every_cadence_tick():
     await asyncio.sleep(0.2)
     await loop.stop()
     assert sum(loop.max_hold_claim(k) for k in keys) == 2  # the tick gave it back
+
+
+def test_an_unreviewed_old_claim_does_not_take_a_repeat_slot():
+    now = [0.0]
+    loop = PositionReviewLoop(runner=AsyncMock(), clock=lambda: now[0])
+    olds = [
+        PositionKey(STRATEGY, "OLD1"),
+        PositionKey(STRATEGY, "OLD2"),
+    ]  # nobody reviews them
+    keys = [PositionKey(STRATEGY, f"P{i}") for i in range(3)]
+    for k in (*olds, *keys):
+        loop.add_position(k.strategy_id, k.position_id)
+    assert all(loop.max_hold_claim(k) for k in olds)
+    _new_cycle(loop)
+    now[0] = 10.0
+    for k in keys:
+        assert loop.max_hold_claim(k)
+    now[0] = 5000.0
+    _new_cycle(loop)
+    assert (
+        sum(loop.max_hold_claim(k) for k in keys) == 2
+    )  # the quota, not blocked by OLD
