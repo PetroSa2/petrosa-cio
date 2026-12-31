@@ -79,6 +79,10 @@ DEFAULT_MAX_HOLD_CLOSES_PER_CYCLE = 5
 MAX_HOLD_CLAIM_TIMEOUT_SECONDS = 600.0
 
 
+#: The wait before a repeat doubles with every request of the same position, up to this many seconds.
+MAX_HOLD_CLAIM_BACKOFF_CAP_SECONDS = 3600.0
+
+
 def max_hold_retry_enabled() -> bool:
     """``CIO_MAX_HOLD_RETRY`` (default on). off/false/0/no: a close request is never repeated until a restart.
     A repeat also needs a fresh read of the open positions that still shows the position open."""
@@ -257,6 +261,10 @@ class PositionReviewLoop:
         ] = {}  # key -> clock() of the request
         self._max_hold_noted: set[PositionKey] = set()
         self._max_hold_sent = 0  # close requests since the last cadence tick
+        self._max_hold_retries: set[PositionKey] = set()  # repeats among them
+        self._max_hold_tries: dict[
+            PositionKey, int
+        ] = {}  # requests per position, for the backoff
         _LOOPS.add(self)
         self._sync_gauge()
 
@@ -291,7 +299,7 @@ class PositionReviewLoop:
                 next(iter(self._positions)),
             )
             del self._positions[oldest]
-            self._max_hold_requested.pop(oldest, None)
+            self._max_hold_clear(oldest)
             self._max_hold_noted.discard(oldest)
             cio_review_loop_evicted.inc()
             logger.warning(
@@ -313,7 +321,7 @@ class PositionReviewLoop:
         removed = self._positions.pop(key, None) is not None
         # Don't touch _inflight: the in-flight re-eval should complete naturally; its result is still useful for
         # audit even if the position has since closed.
-        self._max_hold_requested.pop(key, None)
+        self._max_hold_clear(key)
         self._max_hold_noted.discard(key)
         if removed:
             self._sync_gauge()
@@ -340,7 +348,7 @@ class PositionReviewLoop:
         if reg is None or reg.filled:
             return False
         del self._positions[key]
-        self._max_hold_requested.pop(key, None)
+        self._max_hold_clear(key)
         self._max_hold_noted.discard(key)
         cio_review_loop_retired_unfilled.labels(reason=reason).inc()
         logger.info(
@@ -388,26 +396,46 @@ class PositionReviewLoop:
             max_hold_hours,
         )
 
+    def _max_hold_clear(self, key: PositionKey) -> None:
+        self._max_hold_requested.pop(key, None)
+        self._max_hold_tries.pop(key, None)
+        self._max_hold_retries.discard(key)
+
+    def _max_hold_wait(self, key: PositionKey) -> float:
+        """Seconds a request stays unrepeated: the timeout, doubled for every earlier repeat, up to the cap."""
+        tries = self._max_hold_tries.get(key, 1)
+        return min(
+            MAX_HOLD_CLAIM_TIMEOUT_SECONDS * 2 ** max(0, tries - 1),
+            MAX_HOLD_CLAIM_BACKOFF_CAP_SECONDS,
+        )
+
+    def _max_hold_timed_out(self, key: PositionKey) -> bool:
+        asked = self._max_hold_requested.get(key)
+        return asked is not None and self._clock() - asked >= self._max_hold_wait(key)
+
     def max_hold_claim(self, key: PositionKey) -> bool:
-        """Take the right to ask for the close of ``key``: True once per position per
-        ``MAX_HOLD_CLAIM_TIMEOUT_SECONDS`` (a close event or a failed publish clears the claim sooner), and only
-        while this cycle has closes left (``CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE``, default 5). A position that gets
-        False is asked again in a later cycle; one whose close never came is asked again after the timeout.
-        Every claim stands alone: no claim blocks another. shortcut: the cycle cap goes to the first claims in review
-        order, not the oldest; a retried claim waits a full timeout, so all get a turn. Upgrade if starvation shows."""
+        """Take the right to ask for the close of ``key``, at most ``CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE`` (default
+        5) per cycle. A position never asked may use every slot. A repeat (no close event since the last
+        request, after a wait that doubles per request, from ``MAX_HOLD_CLAIM_TIMEOUT_SECONDS`` up to
+        ``MAX_HOLD_CLAIM_BACKOFF_CAP_SECONDS``) may use at most half the slots, so repeats never starve positions
+        never asked. A close event or a failed publish clears the claim. Claims are independent: none blocks
+        another. A position that gets False is asked again in a later cycle.
+        shortcut: slots go in review order, not oldest first; the backoff gives every claim a turn."""
         if key not in self._positions:
             return False
-        now = self._clock()
-        asked = self._max_hold_requested.get(key)
-        if asked is not None:
-            if (
-                now - asked < MAX_HOLD_CLAIM_TIMEOUT_SECONDS
-                or not max_hold_retry_enabled()
-            ):
+        limit = max_hold_closes_per_cycle()
+        repeat = key in self._max_hold_requested
+        if repeat:
+            if not self._max_hold_timed_out(key) or not max_hold_retry_enabled():
                 return False
-        if self._max_hold_sent >= max_hold_closes_per_cycle():
+            if len(self._max_hold_retries) >= max(1, limit // 2):
+                return False
+        if self._max_hold_sent >= limit:
             return False
-        self._max_hold_requested[key] = now
+        self._max_hold_requested[key] = self._clock()
+        self._max_hold_tries[key] = self._max_hold_tries.get(key, 0) + 1
+        if repeat:
+            self._max_hold_retries.add(key)
         self._max_hold_sent += 1
         return True
 
@@ -435,14 +463,15 @@ class PositionReviewLoop:
         instead, and an unreadable or unclear answer sends nothing and restamps the claim (asked again after the timeout).
         shortcut: only a restored position is retired on its absence, since only its id is the store's id;
         upgrade when the store keeps the id CIO gave the intent."""
-        asked = self._max_hold_requested.get(key)
-        if (
-            asked is not None
-            and self._clock() - asked >= MAX_HOLD_CLAIM_TIMEOUT_SECONDS
-        ):
+        if self._max_hold_timed_out(key):
+            limit = max_hold_closes_per_cycle()
+            if self._max_hold_sent >= limit or len(self._max_hold_retries) >= max(
+                1, limit // 2
+            ):
+                return False  # no slot for a repeat: read nothing
             if await self._max_hold_retry_allowed(key):
                 return self.max_hold_claim(key)
-            # Refused: restamp, so this claim does not stay the oldest and block the retries of the others.
+            # Refused: restamp, so the store is read for this claim again only after its wait.
             if key in self._max_hold_requested:
                 self._max_hold_requested[key] = self._clock()
             return False
@@ -450,12 +479,12 @@ class PositionReviewLoop:
 
     def max_hold_forget(self, key: PositionKey) -> None:
         """The position is no longer over its max hold: its request is void."""
-        self._max_hold_requested.pop(key, None)
+        self._max_hold_clear(key)
 
     def max_hold_release(self, key: PositionKey) -> None:
         """A close request that was not sent may be asked for again."""
         if key in self._max_hold_requested:
-            del self._max_hold_requested[key]
+            self._max_hold_clear(key)
             self._max_hold_sent = max(0, self._max_hold_sent - 1)
 
     # ----- restore after a restart ----------------------------------------
@@ -593,6 +622,7 @@ class PositionReviewLoop:
             # iteration doesn't surprise us.
             self.expire_unfilled()
             self._max_hold_sent = 0
+            self._max_hold_retries.clear()
             for key in list(self._positions):
                 await self._fire_once(
                     key, source=SOURCE_CADENCE, reason="scheduled_review_cadence"

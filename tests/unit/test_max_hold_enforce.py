@@ -580,3 +580,94 @@ async def test_dead_claim_and_raised_max_hold_do_not_block_an_open_newer_claim()
     sent = [d.position_id for d in _exits(router, enforcer)]
     # the dead claim sent nothing more; the open newer one was asked again
     assert sent == ["P0", "P1", "P2", "P2"]
+
+
+def _new_cycle(loop):
+    loop._max_hold_sent = 0
+    loop._max_hold_retries.clear()
+
+
+@pytest.mark.asyncio
+async def test_every_open_position_is_sent_at_least_once_despite_repeats():
+    now = [0.0]
+    keys = [PositionKey(STRATEGY, f"P{i}") for i in range(40)]
+    read = AsyncMock(return_value=_found(*(k.position_id for k in keys)))
+    loop = PositionReviewLoop(
+        runner=AsyncMock(),
+        interval_seconds=300,
+        clock=lambda: now[0],
+        open_positions=read,
+    )
+    for k in keys:
+        loop.add_position(k.strategy_id, k.position_id)
+    sent: dict[str, int] = {}
+    for _ in range(60):  # a 300 s cycle: no close ever lands
+        _new_cycle(loop)
+        for k in keys:
+            if await loop.max_hold_try_claim(k):
+                sent[k.position_id] = sent.get(k.position_id, 0) + 1
+        now[0] += 300.0
+    assert len(sent) == 40
+    assert max(sent.values()) <= 7  # waits 600, 1200, 2400, then 3600 s
+
+
+def test_repeats_never_take_more_than_half_the_slots():
+    now = [0.0]
+    loop = PositionReviewLoop(runner=AsyncMock(), clock=lambda: now[0])
+    keys = [PositionKey(STRATEGY, f"P{i}") for i in range(12)]
+    for k in keys:
+        loop.add_position(k.strategy_id, k.position_id)
+    assert sum(loop.max_hold_claim(k) for k in keys[:5]) == 5
+    now[0] = MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+    _new_cycle(loop)
+    assert sum(loop.max_hold_claim(k) for k in keys[:5]) == 2  # repeats first in order
+    assert sum(loop.max_hold_claim(k) for k in keys[5:]) == 3  # never asked: the rest
+
+
+def test_wait_doubles_per_request_up_to_the_cap():
+    now = [0.0]
+    loop = PositionReviewLoop(runner=AsyncMock(), clock=lambda: now[0])
+    key = PositionKey(STRATEGY, "P0")
+    loop.add_position(key.strategy_id, key.position_id)
+    waits = []
+    for _ in range(6):
+        _new_cycle(loop)
+        assert loop.max_hold_claim(key)
+        waits.append(loop._max_hold_wait(key))
+        now[0] += loop._max_hold_wait(key) - 1
+        assert not loop.max_hold_claim(key)  # one second too early
+        now[0] += 1
+    assert waits == [600, 1200, 2400, 3600, 3600, 3600]
+
+
+def test_backoff_restarts_when_the_claim_is_cleared():
+    now = [0.0]
+    loop = PositionReviewLoop(runner=AsyncMock(), clock=lambda: now[0])
+    key = PositionKey(STRATEGY, "P0")
+    loop.add_position(key.strategy_id, key.position_id)
+    assert loop.max_hold_claim(key)
+    now[0] = 700.0
+    _new_cycle(loop)
+    assert loop.max_hold_claim(key)  # second request: wait 1200 s
+    loop.max_hold_forget(key)  # no longer over its max hold
+    assert loop.max_hold_claim(key)
+    assert loop._max_hold_wait(key) == MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_repeat_quota_is_renewed_on_every_cadence_tick():
+    now = [0.0]
+    loop = PositionReviewLoop(
+        runner=AsyncMock(), interval_seconds=0.05, clock=lambda: now[0]
+    )
+    keys = [PositionKey(STRATEGY, f"P{i}") for i in range(4)]
+    for k in keys:
+        loop.add_position(k.strategy_id, k.position_id)
+        assert loop.max_hold_claim(k)
+    now[0] = MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+    _new_cycle(loop)
+    assert sum(loop.max_hold_claim(k) for k in keys) == 2  # quota used up
+    await loop.start()
+    await asyncio.sleep(0.2)
+    await loop.stop()
+    assert sum(loop.max_hold_claim(k) for k in keys) == 2  # the tick gave it back
