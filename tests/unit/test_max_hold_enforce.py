@@ -506,3 +506,50 @@ async def test_close_event_with_another_id_is_caught_by_the_state_check():
     assert key in loop._max_hold_requested  # the event did not match
     assert not await loop.max_hold_try_claim(key)  # no second order
     assert key not in loop.active_positions()
+
+
+@pytest.mark.asyncio
+async def test_stuck_claim_does_not_block_the_retry_of_a_newer_one():
+    now = [0.0]
+    read = AsyncMock(return_value=_found("P1"))  # P0 is not listed, not restored
+    loop = PositionReviewLoop(
+        runner=AsyncMock(),
+        interval_seconds=60,
+        clock=lambda: now[0],
+        open_positions=read,
+    )
+    p0, p1 = PositionKey(STRATEGY, "P0"), PositionKey(STRATEGY, "P1")
+    for k in (p0, p1):
+        loop.add_position(k.strategy_id, k.position_id)
+    assert loop.max_hold_claim(p0)  # t=0
+    now[0], loop._max_hold_sent = 60.0, 0
+    assert loop.max_hold_claim(p1)  # t=60
+    now[0], loop._max_hold_sent = 700.0, 0
+    assert not await loop.max_hold_try_claim(p0)  # refused: stuck
+    assert await loop.max_hold_try_claim(p1)  # not blocked by the older P0
+    # the stuck one is looked at again only after another timeout
+    now[0], loop._max_hold_sent = 700.0 + MAX_HOLD_CLAIM_TIMEOUT_SECONDS, 0
+    read.reset_mock()
+    assert not await loop.max_hold_try_claim(p0)
+    read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_arbiter_repeats_a_close_only_through_the_state_check():
+    arbiter, loop, router, enforcer = _setup(66.0, [144.0])
+    now = [0.0]
+    loop._clock = lambda: now[0]
+    loop._open_positions = read = AsyncMock(return_value=_found("P0"))
+    await _review(arbiter)
+    assert len(_exits(router, enforcer)) == 1
+    now[0] = MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+    loop._max_hold_sent = 0
+    read.return_value = _found("OTHER")  # no longer open
+    await _review(arbiter)
+    assert len(_exits(router, enforcer)) == 1  # state check refused the repeat
+    read.assert_awaited_once()
+    now[0] += MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+    loop._max_hold_sent = 0
+    read.return_value = _found("P0")
+    await _review(arbiter)
+    assert len(_exits(router, enforcer)) == 2  # still open: asked again

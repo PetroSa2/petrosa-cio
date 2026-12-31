@@ -416,10 +416,28 @@ class PositionReviewLoop:
         self._max_hold_sent += 1
         return True
 
+    async def _max_hold_retry_allowed(self, key: PositionKey) -> bool:
+        """True when the open positions still list ``key``. A closed restored position is retired."""
+        if not max_hold_retry_enabled() or self._open_positions is None:
+            return False
+        try:
+            found = await self._open_positions()
+        except Exception:
+            logger.warning(
+                "position_review_loop.max_hold_retry_unchecked", exc_info=True
+            )
+            return False
+        if key.position_id in found.ids:
+            return True
+        if found.complete and key in self._restored:
+            self._restored.discard(key)
+            self.remove_position(key.strategy_id, key.position_id)
+        return False
+
     async def max_hold_try_claim(self, key: PositionKey) -> bool:
         """``max_hold_claim`` for the caller that is about to send. A repeat of a request that timed out first
         reads the open positions: it is sent only when the position is still open. A closed one is retired
-        instead, and an unreadable or unclear answer sends nothing (the next cycle asks again).
+        instead, and an unreadable or unclear answer sends nothing and restamps the claim (asked again after the timeout).
         shortcut: only a restored position is retired on its absence, since only its id is the store's id;
         upgrade when the store keeps the id CIO gave the intent."""
         asked = self._max_hold_requested.get(key)
@@ -427,20 +445,12 @@ class PositionReviewLoop:
             asked is not None
             and self._clock() - asked >= MAX_HOLD_CLAIM_TIMEOUT_SECONDS
         ):
-            if not max_hold_retry_enabled() or self._open_positions is None:
-                return False
-            try:
-                found = await self._open_positions()
-            except Exception:
-                logger.warning(
-                    "position_review_loop.max_hold_retry_unchecked", exc_info=True
-                )
-                return False
-            if key.position_id not in found.ids:
-                if found.complete and key in self._restored:
-                    self._restored.discard(key)
-                    self.remove_position(key.strategy_id, key.position_id)
-                return False
+            if await self._max_hold_retry_allowed(key):
+                return self.max_hold_claim(key)
+            # Refused: restamp, so this claim does not stay the oldest and block the retries of the others.
+            if key in self._max_hold_requested:
+                self._max_hold_requested[key] = self._clock()
+            return False
         return self.max_hold_claim(key)
 
     def max_hold_release(self, key: PositionKey) -> None:
