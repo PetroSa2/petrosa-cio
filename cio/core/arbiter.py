@@ -356,7 +356,7 @@ class SignalArbiter:
             return False
         if self._router is None or not await self._exit_by_position_supported():
             return False
-        if not loop.max_hold_claim(key):
+        if not await loop.max_hold_try_claim(key):
             return False
         decision = DecisionResult(
             hard_blocked=False,

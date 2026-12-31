@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from cio.core.arbiter import SignalArbiter
+from cio.core.execution_events_consumer import ExecutionEventsConsumer
+from cio.core.open_positions import OpenPositions
 from cio.core.position_review_loop import (
     MAX_HOLD_CLAIM_TIMEOUT_SECONDS,
     PositionKey,
@@ -345,3 +347,162 @@ def test_claim_cleared_by_close_event_is_not_kept():
 def test_claim_refused_for_unregistered_position():
     loop = PositionReviewLoop(runner=AsyncMock(), interval_seconds=60)
     assert not loop.max_hold_claim(PositionKey(STRATEGY, "NOPE"))
+
+
+def _found(*ids: str, complete: bool = True) -> OpenPositions:
+    return OpenPositions(
+        positions=[], ids=frozenset(ids), unusable=0, complete=complete
+    )
+
+
+def _expired_loop(found=None, raises=False, restored=False, reader=True):
+    now = [0.0]
+    read = AsyncMock(side_effect=RuntimeError("dm down") if raises else None)
+    if not raises:
+        read.return_value = found if found is not None else _found("P0")
+    loop = PositionReviewLoop(
+        runner=AsyncMock(),
+        interval_seconds=60,
+        clock=lambda: now[0],
+        open_positions=read if reader else None,
+    )
+    key = PositionKey(STRATEGY, "P0")
+    loop.add_position(key.strategy_id, key.position_id)
+    if restored:
+        loop._restored.add(key)
+    assert loop.max_hold_claim(key)
+    loop._max_hold_sent = 0
+    now[0] += MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+    return loop, key, read
+
+
+@pytest.mark.asyncio
+async def test_retry_is_sent_only_when_the_position_is_still_open():
+    loop, key, read = _expired_loop(_found("P0"))
+    assert await loop.max_hold_try_claim(key)
+    read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_retry_of_a_closed_restored_position_retires_it_and_sends_nothing():
+    loop, key, _ = _expired_loop(_found("OTHER"), restored=True)
+    assert not await loop.max_hold_try_claim(key)
+    assert key not in loop.active_positions()
+    assert key not in loop._max_hold_requested
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"found": _found("OTHER")},  # absent, but not a restored id: unclear
+        {"found": _found("OTHER", complete=False), "restored": True},  # full page
+        {"raises": True},  # the read failed
+        {"reader": False},  # nothing to read with
+    ],
+)
+async def test_retry_sends_nothing_when_the_state_is_unclear(kwargs):
+    loop, key, _ = _expired_loop(**kwargs)
+    assert not await loop.max_hold_try_claim(key)
+    assert key in loop.active_positions()  # kept, asked again next cycle
+
+
+@pytest.mark.asyncio
+async def test_retry_flag_off_never_repeats_a_request():
+    loop, key, read = _expired_loop(_found("P0"))
+    with patch.dict(os.environ, {"CIO_MAX_HOLD_RETRY": "off"}):
+        assert not await loop.max_hold_try_claim(key)
+        assert not loop.max_hold_claim(key)
+    read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_first_request_does_not_read_the_open_positions():
+    loop, key, read = _expired_loop()
+    fresh = PositionKey(STRATEGY, "P9")
+    loop.add_position(fresh.strategy_id, fresh.position_id)
+    assert await loop.max_hold_try_claim(fresh)
+    read.assert_not_awaited()
+
+
+def test_timed_out_claims_are_retried_oldest_first():
+    now = [0.0]
+    loop = PositionReviewLoop(
+        runner=AsyncMock(), interval_seconds=60, clock=lambda: now[0]
+    )
+    keys = [PositionKey(STRATEGY, f"P{i}") for i in range(8)]
+    for k in keys:
+        loop.add_position(k.strategy_id, k.position_id)
+    assert sum(loop.max_hold_claim(k) for k in keys[:5]) == 5  # t=0
+    now[0], loop._max_hold_sent = 60.0, 0
+    assert sum(loop.max_hold_claim(k) for k in keys[5:]) == 3  # t=60
+    now[0], loop._max_hold_sent = 700.0, 0
+    won = {k.position_id for k in reversed(keys) if loop.max_hold_claim(k)}
+    assert won == {"P0", "P1", "P2", "P3", "P4"}  # not the newer P5-P7 first
+
+
+def test_eviction_and_unfilled_retire_drop_the_claim():
+    loop = PositionReviewLoop(runner=AsyncMock(), interval_seconds=60, max_positions=1)
+    a = PositionKey(STRATEGY, "A")
+    loop.add_position(a.strategy_id, a.position_id)
+    assert loop.max_hold_claim(a)
+    loop.add_position(STRATEGY, "B")  # evicts A
+    assert a not in loop._max_hold_requested
+    b = PositionKey(STRATEGY, "B")
+    assert loop.max_hold_claim(b)
+    loop.retire_unfilled(STRATEGY, "B", reason="ttl")
+    assert b not in loop._max_hold_requested
+
+
+def _event(**over):
+    # The shape te publishes for a max hold close (tradeengine _publish_cio_exit_filled).
+    payload = {
+        "event_type": "filled",
+        "strategy_id": STRATEGY,
+        "order_id": "99123",
+        "reason": "cio_exit_now",
+        "reduce_only": True,
+        "position_status": "closed",
+        "client_order_id": "P0",
+    }
+    payload.update(over)
+    msg = MagicMock()
+    msg.subject = "execution.events.filled"
+    msg.data = json.dumps(payload).encode()
+    return msg
+
+
+def _consumer(loop):
+    return ExecutionEventsConsumer(
+        nats_client=AsyncMock(),
+        environment="test",
+        portfolio_tracker=MagicMock(record_exit=AsyncMock()),
+        position_review_loop=loop,
+    )
+
+
+@pytest.mark.asyncio
+async def test_close_event_with_the_position_id_clears_the_claim():
+    loop, key, _ = _expired_loop()
+    await _consumer(loop)._handle_message(_event())
+    assert key not in loop.active_positions()
+    assert key not in loop._max_hold_requested
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_event_keeps_the_claim():
+    loop, key, _ = _expired_loop()
+    await _consumer(loop)._handle_message(
+        _event(event_type="partial_fill", position_status="partially_closed")
+    )
+    assert key in loop._max_hold_requested
+
+
+@pytest.mark.asyncio
+async def test_close_event_with_another_id_is_caught_by_the_state_check():
+    # The row carries a client order id that is not the id CIO restored the position under.
+    loop, key, _ = _expired_loop(_found("OTHER"), restored=True)
+    await _consumer(loop)._handle_message(_event(client_order_id="CLIENT-77"))
+    assert key in loop._max_hold_requested  # the event did not match
+    assert not await loop.max_hold_try_claim(key)  # no second order
+    assert key not in loop.active_positions()

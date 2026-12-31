@@ -79,6 +79,17 @@ DEFAULT_MAX_HOLD_CLOSES_PER_CYCLE = 5
 MAX_HOLD_CLAIM_TIMEOUT_SECONDS = 600.0
 
 
+def max_hold_retry_enabled() -> bool:
+    """``CIO_MAX_HOLD_RETRY`` (default on). off/false/0/no: a close request is never repeated until a restart.
+    A repeat also needs a fresh read of the open positions that still shows the position open."""
+    return os.getenv("CIO_MAX_HOLD_RETRY", "true").strip().lower() not in {
+        "0",
+        "false",
+        "off",
+        "no",
+    }
+
+
 def max_hold_closes_per_cycle() -> int:
     """``CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE`` (default 5): most max-hold close requests per review cycle."""
     try:
@@ -280,6 +291,8 @@ class PositionReviewLoop:
                 next(iter(self._positions)),
             )
             del self._positions[oldest]
+            self._max_hold_requested.pop(oldest, None)
+            self._max_hold_noted.discard(oldest)
             cio_review_loop_evicted.inc()
             logger.warning(
                 "position_review_loop.evicted position=%s max_positions=%d",
@@ -327,6 +340,8 @@ class PositionReviewLoop:
         if reg is None or reg.filled:
             return False
         del self._positions[key]
+        self._max_hold_requested.pop(key, None)
+        self._max_hold_noted.discard(key)
         cio_review_loop_retired_unfilled.labels(reason=reason).inc()
         logger.info(
             "position_review_loop.retired_unfilled position=%s reason=%s", key, reason
@@ -382,13 +397,51 @@ class PositionReviewLoop:
             return False
         now = self._clock()
         asked = self._max_hold_requested.get(key)
-        if asked is not None and now - asked < MAX_HOLD_CLAIM_TIMEOUT_SECONDS:
-            return False
+        if asked is not None:
+            if (
+                now - asked < MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+                or not max_hold_retry_enabled()
+            ):
+                return False
+            # Fair rotation: of the timed-out claims, the one asked longest ago goes first.
+            if any(
+                t < asked and now - t >= MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+                for k, t in self._max_hold_requested.items()
+                if k != key
+            ):
+                return False
         if self._max_hold_sent >= max_hold_closes_per_cycle():
             return False
         self._max_hold_requested[key] = now
         self._max_hold_sent += 1
         return True
+
+    async def max_hold_try_claim(self, key: PositionKey) -> bool:
+        """``max_hold_claim`` for the caller that is about to send. A repeat of a request that timed out first
+        reads the open positions: it is sent only when the position is still open. A closed one is retired
+        instead, and an unreadable or unclear answer sends nothing (the next cycle asks again).
+        shortcut: only a restored position is retired on its absence, since only its id is the store's id;
+        upgrade when the store keeps the id CIO gave the intent."""
+        asked = self._max_hold_requested.get(key)
+        if (
+            asked is not None
+            and self._clock() - asked >= MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+        ):
+            if not max_hold_retry_enabled() or self._open_positions is None:
+                return False
+            try:
+                found = await self._open_positions()
+            except Exception:
+                logger.warning(
+                    "position_review_loop.max_hold_retry_unchecked", exc_info=True
+                )
+                return False
+            if key.position_id not in found.ids:
+                if found.complete and key in self._restored:
+                    self._restored.discard(key)
+                    self.remove_position(key.strategy_id, key.position_id)
+                return False
+        return self.max_hold_claim(key)
 
     def max_hold_release(self, key: PositionKey) -> None:
         """A close request that was not sent may be asked for again."""
