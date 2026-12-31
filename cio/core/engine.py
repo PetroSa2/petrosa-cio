@@ -256,15 +256,8 @@ class CodeEngine:
             )
         if context.regime.regime in REGIME_HARD_BLOCKS and regime_state.available:
             result.hard_blocked = True
+            # The orchestrator logs it: it can run this engine twice for one decision (#515).
             result.block_reason = REGIME_HARD_BLOCKS[context.regime.regime]
-            logger.warning(
-                "Regime hard block triggered",
-                extra={
-                    "correlation_id": context.correlation_id,
-                    "regime": context.regime.regime,
-                    "block_reason": result.block_reason,
-                },
-            )
             return result
 
         # 3. PARAMETER GENERATION (prefer the levels carried by the order)
@@ -343,11 +336,5 @@ class CodeEngine:
                     f"{integrity.open_round_age_hours:.1f}h old, over 3x the median holding time "
                     f"({integrity.median_holding_hours:.1f}h, {integrity.holding_source}); "
                     "exits are not being attributed, sized at the probe"
-                )
-                logger.warning(
-                    "DATA_INTEGRITY strategy=%s %s",
-                    context.strategy_id,
-                    integrity.model_dump_json(),
-                    extra={"correlation_id": context.correlation_id},
                 )
         return result

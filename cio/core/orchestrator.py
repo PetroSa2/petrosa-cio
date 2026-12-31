@@ -16,7 +16,7 @@ from cio.core.confidence_calibration import (
     effective_confidence,
 )
 from cio.core.context_gate import apply_context_gate
-from cio.core.engine import CodeEngine
+from cio.core.engine import REGIME_HARD_BLOCKS, CodeEngine
 from cio.core.leverage_arbiter import arbitrate_leverage
 from cio.core.llm_fallback import llm_fallback_mode
 from cio.core.metrics import meter
@@ -412,6 +412,19 @@ class Orchestrator:
                         "calibrated_size_usd": calibrated_result.kelly_position_usd,
                     },
                 )
+            gate = code_result.net_ev_gate
+            if (
+                isinstance(gate, NetEvGate)
+                and gate.integrity is not None
+                and code_result.sizing is not None
+            ):
+                # Expected and handled (sized at the probe), and it repeats on every review (#515).
+                logger.info(
+                    "DATA_INTEGRITY strategy=%s %s",
+                    context.strategy_id,
+                    gate.integrity.model_dump_json(),
+                    extra={"correlation_id": context.correlation_id},
+                )
             # petrosa-cio#507: a position review whose own regime is unavailable (missing, low confidence, stale or
             # undated) ends here, before any LLM call and before an admission is recorded. For an entry such a
             # regime means probe size; a review has nothing to size, and reviews share the LLM account with live
@@ -452,7 +465,6 @@ class Orchestrator:
                     )
             # Cost-share pre-filter (petrosa-cio#296, rule 19), before any LLM call and before the
             # admission is recorded: skip when c/S > p_ref (R + 1) - 1. Log-only by default.
-            gate = code_result.net_ev_gate
             if (
                 self.use_llm_reasoning
                 and not code_result.hard_blocked
@@ -596,7 +608,10 @@ class Orchestrator:
                 return _fallback_decision
 
             if code_result.hard_blocked:
-                logger.warning(
+                # A regime block is an expected decision; the other blocks are limits or faults (#515).
+                expected = code_result.block_reason in REGIME_HARD_BLOCKS.values()
+                logger.log(
+                    logging.INFO if expected else logging.WARNING,
                     f"⛔ HARD BLOCK DETECTED | Reason: {code_result.block_reason}",
                     extra={
                         "correlation_id": context.correlation_id,

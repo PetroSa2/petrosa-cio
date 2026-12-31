@@ -4,8 +4,10 @@ from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from opentelemetry.sdk._logs import LoggerProvider
+from petrosa_otel import logging_handlers
 
-from cio.main import _connect_redis, main
+from cio.main import _connect_redis, attach_logging_handler, main
 
 
 @pytest.mark.asyncio
@@ -525,3 +527,14 @@ async def test_connect_redis_times_startup_ping_as_other_family(monkeypatch):
         "operation_family": "other",
         "environment": "qa",
     }
+
+
+def test_the_real_logging_handler_attaches(monkeypatch):
+    """Not mocked: petrosa-otel must find a LoggingHandler in the installed SDK (#515)."""
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(logging_handlers, "_global_logger_provider", LoggerProvider())
+    monkeypatch.setattr(logging_handlers, "_otlp_logging_handler", None)
+
+    assert attach_logging_handler(use_json_format=True) is True
+    assert [type(handler).__name__ for handler in root.handlers] == ["LoggingHandler"]
