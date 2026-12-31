@@ -74,6 +74,35 @@ def unfilled_ttl_from_env() -> float:
     return value if value > 0 else DEFAULT_UNFILLED_TTL_SECONDS
 
 
+DEFAULT_MAX_HOLD_CLOSES_PER_CYCLE = 5
+# A max-hold close request that got no close event within this many seconds is asked again.
+MAX_HOLD_CLAIM_TIMEOUT_SECONDS = 600.0
+
+
+#: The wait before a repeat doubles with every request of the same position, up to this many seconds.
+MAX_HOLD_CLAIM_BACKOFF_CAP_SECONDS = 3600.0
+
+
+def max_hold_retry_enabled() -> bool:
+    """``CIO_MAX_HOLD_RETRY`` (default on). off/false/0/no: a close request is never repeated until a restart.
+    A repeat also needs a fresh read of the open positions that still shows the position open."""
+    return os.getenv("CIO_MAX_HOLD_RETRY", "true").strip().lower() not in {
+        "0",
+        "false",
+        "off",
+        "no",
+    }
+
+
+def max_hold_closes_per_cycle() -> int:
+    """``CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE`` (default 5): most max-hold close requests per review cycle."""
+    try:
+        value = int(os.environ["CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE"])
+    except (KeyError, ValueError):
+        return DEFAULT_MAX_HOLD_CLOSES_PER_CYCLE
+    return value if value > 0 else DEFAULT_MAX_HOLD_CLOSES_PER_CYCLE
+
+
 def max_positions_from_env() -> int:
     """``CIO_REVIEW_LOOP_MAX_POSITIONS`` (default 200); an unreadable or non-positive value is the default."""
     try:
@@ -132,6 +161,8 @@ class _Registration:
 
     registered_at: float
     filled: bool = False
+    # Wall-clock time the position was opened (the registration time, or the stored entry time when restored).
+    opened_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -224,6 +255,19 @@ class PositionReviewLoop:
         # The router registers every position this process opens, so only older ones are restored.
         self._created_at = datetime.now(UTC)
         self._restored: set[PositionKey] = set()
+        # Positions a max-hold close was requested for (never asked twice) or whose breach was only logged.
+        self._max_hold_requested: dict[
+            PositionKey, float
+        ] = {}  # key -> clock() of the request
+        self._max_hold_noted: set[PositionKey] = set()
+        self._max_hold_sent = 0  # close requests since the last cadence tick
+        self._max_hold_retries: set[PositionKey] = set()  # repeats among them
+        # Claims looked at this cycle and the last: only these compete for the repeat slots.
+        self._max_hold_seen: set[PositionKey] = set()
+        self._max_hold_seen_before: set[PositionKey] = set()
+        self._max_hold_tries: dict[
+            PositionKey, int
+        ] = {}  # requests per position, for the backoff
         _LOOPS.add(self)
         self._sync_gauge()
 
@@ -235,7 +279,11 @@ class PositionReviewLoop:
     # ----- registry -------------------------------------------------------
 
     def add_position(
-        self, strategy_id: str, position_id: str, symbol: Any = None
+        self,
+        strategy_id: str,
+        position_id: str,
+        symbol: Any = None,
+        opened_at: datetime | None = None,
     ) -> bool:
         """Register a position so the cadence tick fires re-evals on it. Idempotent: returns True only when it
         was not registered yet. When the registry is full the OLDEST registration is evicted (logged, counted).
@@ -254,13 +302,17 @@ class PositionReviewLoop:
                 next(iter(self._positions)),
             )
             del self._positions[oldest]
+            self._max_hold_clear(oldest)
+            self._max_hold_noted.discard(oldest)
             cio_review_loop_evicted.inc()
             logger.warning(
                 "position_review_loop.evicted position=%s max_positions=%d",
                 oldest,
                 self._max_positions,
             )
-        self._positions[key] = _Registration(registered_at=self._clock())
+        self._positions[key] = _Registration(
+            registered_at=self._clock(), opened_at=opened_at or datetime.now(UTC)
+        )
         self._sync_gauge()
         logger.debug("position_review_loop.added position=%s", key)
         return True
@@ -272,6 +324,8 @@ class PositionReviewLoop:
         removed = self._positions.pop(key, None) is not None
         # Don't touch _inflight: the in-flight re-eval should complete naturally; its result is still useful for
         # audit even if the position has since closed.
+        self._max_hold_clear(key)
+        self._max_hold_noted.discard(key)
         if removed:
             self._sync_gauge()
             logger.debug("position_review_loop.removed position=%s", key)
@@ -297,6 +351,8 @@ class PositionReviewLoop:
         if reg is None or reg.filled:
             return False
         del self._positions[key]
+        self._max_hold_clear(key)
+        self._max_hold_noted.discard(key)
         cio_review_loop_retired_unfilled.labels(reason=reason).inc()
         logger.info(
             "position_review_loop.retired_unfilled position=%s reason=%s", key, reason
@@ -320,6 +376,145 @@ class PositionReviewLoop:
         """Snapshot of currently-registered positions (sorted for stability)."""
         return sorted(self._positions, key=lambda k: (k.strategy_id, k.position_id))
 
+    # ----- max hold -------------------------------------------------------
+
+    def max_hold_age_hours(self, key: PositionKey) -> float | None:
+        """Hours since the position was opened, or None when it is not registered."""
+        reg = self._positions.get(key)
+        if reg is None or reg.opened_at is None:
+            return None
+        return (datetime.now(UTC) - reg.opened_at).total_seconds() / 3600
+
+    def max_hold_log_only(
+        self, key: PositionKey, age_h: float, max_hold_hours: float
+    ) -> None:
+        """Log a breach once per position when enforcement is off."""
+        if key in self._max_hold_noted:
+            return
+        self._max_hold_noted.add(key)
+        logger.info(
+            "max_hold_exceeded.log_only position=%s age_h=%.1f max_hold_h=%.1f (not enforced)",
+            key,
+            age_h,
+            max_hold_hours,
+        )
+
+    def _max_hold_new_cycle(self) -> None:
+        self._max_hold_sent = 0
+        self._max_hold_retries.clear()
+        self._max_hold_seen_before, self._max_hold_seen = self._max_hold_seen, set()
+
+    def _max_hold_repeat_slot(self, key: PositionKey) -> bool:
+        """A repeat needs a free slot and must be among the oldest-asked timed-out claims that are being reviewed
+        (a claim nobody reviews, for example a trade engine without the capability, takes no place)."""
+        limit = max_hold_closes_per_cycle()
+        quota = max(1, limit // 2)
+        if self._max_hold_sent >= limit or len(self._max_hold_retries) >= quota:
+            return False
+        asked = (self._max_hold_requested[key], key.position_id)
+        older = sum(
+            1
+            for k, t in self._max_hold_requested.items()
+            if k != key
+            and (k in self._max_hold_seen or k in self._max_hold_seen_before)
+            and self._max_hold_timed_out(k)
+            and (t, k.position_id) < asked
+            and k not in self._max_hold_retries
+        )
+        return older < quota
+
+    def _max_hold_clear(self, key: PositionKey) -> None:
+        self._max_hold_requested.pop(key, None)
+        self._max_hold_tries.pop(key, None)
+        self._max_hold_retries.discard(key)
+        self._max_hold_seen.discard(key)
+        self._max_hold_seen_before.discard(key)
+
+    def _max_hold_wait(self, key: PositionKey) -> float:
+        """Seconds a request stays unrepeated: the timeout, doubled for every earlier repeat, up to the cap."""
+        tries = self._max_hold_tries.get(key, 1)
+        return min(
+            MAX_HOLD_CLAIM_TIMEOUT_SECONDS * 2 ** max(0, tries - 1),
+            MAX_HOLD_CLAIM_BACKOFF_CAP_SECONDS,
+        )
+
+    def _max_hold_timed_out(self, key: PositionKey) -> bool:
+        asked = self._max_hold_requested.get(key)
+        return asked is not None and self._clock() - asked >= self._max_hold_wait(key)
+
+    def max_hold_claim(self, key: PositionKey) -> bool:
+        """Take the right to ask for the close of ``key``, at most ``CIO_MAX_HOLD_MAX_CLOSES_PER_CYCLE`` (default
+        5) per cycle. A position never asked may use every slot. A repeat (no close event since the last
+        request, after a wait that doubles per request, from ``MAX_HOLD_CLAIM_TIMEOUT_SECONDS`` up to
+        ``MAX_HOLD_CLAIM_BACKOFF_CAP_SECONDS``) may use at most half the slots, so repeats never starve positions
+        never asked. A close event or a failed publish clears the claim. Claims are independent: none blocks
+        another. A position that gets False is asked again in a later cycle.
+        Repeat slots go to the oldest-asked claims that are being reviewed."""
+        if key not in self._positions:
+            return False
+        limit = max_hold_closes_per_cycle()
+        repeat = key in self._max_hold_requested
+        if repeat:
+            self._max_hold_seen.add(key)
+            if not self._max_hold_timed_out(key) or not max_hold_retry_enabled():
+                return False
+            if not self._max_hold_repeat_slot(key):
+                return False
+        if self._max_hold_sent >= limit:
+            return False
+        self._max_hold_requested[key] = self._clock()
+        self._max_hold_tries[key] = self._max_hold_tries.get(key, 0) + 1
+        if repeat:
+            self._max_hold_retries.add(key)
+        self._max_hold_sent += 1
+        return True
+
+    async def _max_hold_retry_allowed(self, key: PositionKey) -> bool:
+        """True when the open positions still list ``key``. A closed restored position is retired."""
+        if not max_hold_retry_enabled() or self._open_positions is None:
+            return False
+        try:
+            found = await self._open_positions()
+        except Exception:
+            logger.warning(
+                "position_review_loop.max_hold_retry_unchecked", exc_info=True
+            )
+            return False
+        if key.position_id in found.ids:
+            return True
+        if found.complete and key in self._restored:
+            self._restored.discard(key)
+            self.remove_position(key.strategy_id, key.position_id)
+        return False
+
+    async def max_hold_try_claim(self, key: PositionKey) -> bool:
+        """``max_hold_claim`` for the caller that is about to send. A repeat of a request that timed out first
+        reads the open positions: it is sent only when the position is still open. A closed one is retired
+        instead, and an unreadable or unclear answer sends nothing and restamps the claim (asked again after the timeout).
+        shortcut: only a restored position is retired on its absence, since only its id is the store's id;
+        upgrade when the store keeps the id CIO gave the intent."""
+        if self._max_hold_timed_out(key):
+            self._max_hold_seen.add(key)
+            if not self._max_hold_repeat_slot(key):
+                return False  # no slot for a repeat: read nothing
+            if await self._max_hold_retry_allowed(key):
+                return self.max_hold_claim(key)
+            # Refused: restamp, so the store is read for this claim again only after its wait.
+            if key in self._max_hold_requested:
+                self._max_hold_requested[key] = self._clock()
+            return False
+        return self.max_hold_claim(key)
+
+    def max_hold_forget(self, key: PositionKey) -> None:
+        """The position is no longer over its max hold: its request is void."""
+        self._max_hold_clear(key)
+
+    def max_hold_release(self, key: PositionKey) -> None:
+        """A close request that was not sent may be asked for again."""
+        if key in self._max_hold_requested:
+            self._max_hold_clear(key)
+            self._max_hold_sent = max(0, self._max_hold_sent - 1)
+
     # ----- restore after a restart ----------------------------------------
 
     def restore(self, found: OpenPositions) -> int:
@@ -329,7 +524,10 @@ class PositionReviewLoop:
         # The newest that fit, added oldest first: the registry evicts in insertion order.
         for position in reversed(older[:room]):
             if self.add_position(
-                position.strategy_id, position.position_id, symbol=position.symbol
+                position.strategy_id,
+                position.position_id,
+                symbol=position.symbol,
+                opened_at=position.opened_at,
             ):
                 self.mark_filled(position.strategy_id, position.position_id)
                 self._restored.add(
@@ -451,6 +649,7 @@ class PositionReviewLoop:
             # Snapshot the active set so a concurrent add/remove during the
             # iteration doesn't surprise us.
             self.expire_unfilled()
+            self._max_hold_new_cycle()
             for key in list(self._positions):
                 await self._fire_once(
                     key, source=SOURCE_CADENCE, reason="scheduled_review_cadence"

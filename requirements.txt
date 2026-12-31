@@ -242,7 +242,7 @@ packaging==26.4
     #   opentelemetry-instrumentation
 petrosa-contracts==0.1.0
     # via petrosa-cio
-petrosa-otel==1.2.1
+petrosa-otel==1.2.2
     # via petrosa-cio
 prometheus-client==0.26.0
     # via petrosa-cio

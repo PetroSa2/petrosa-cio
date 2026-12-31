@@ -324,3 +324,23 @@ async def test_llm_calls_of_one_review_round(monkeypatch, regime, llm_calls):
     await builder.close()
     assert len(decisions) == 57
     assert complete.await_count == llm_calls
+
+
+@pytest.mark.asyncio
+async def test_reader_ids_include_strategy_position_and_client_order_ids():
+    from cio.core.open_positions import open_positions_reader
+
+    row = {
+        "strategy_id": "s",
+        "position_id": "TE-1",
+        "strategy_position_id": "SP-1",
+        "client_order_id": "CO-1",
+        "entry_time": "2026-01-01T00:00:00",
+    }
+
+    def server(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [row]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(server))
+    found = await open_positions_reader(client, "http://dm")()
+    assert found.ids == {"TE-1", "SP-1", "CO-1"}
