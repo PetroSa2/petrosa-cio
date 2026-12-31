@@ -425,20 +425,21 @@ async def test_first_request_does_not_read_the_open_positions():
     read.assert_not_awaited()
 
 
-def test_timed_out_claims_are_retried_oldest_first():
+def test_each_claim_times_out_on_its_own():
     now = [0.0]
     loop = PositionReviewLoop(
         runner=AsyncMock(), interval_seconds=60, clock=lambda: now[0]
     )
-    keys = [PositionKey(STRATEGY, f"P{i}") for i in range(8)]
-    for k in keys:
+    old, new = PositionKey(STRATEGY, "OLD"), PositionKey(STRATEGY, "NEW")
+    for k in (old, new):
         loop.add_position(k.strategy_id, k.position_id)
-    assert sum(loop.max_hold_claim(k) for k in keys[:5]) == 5  # t=0
+    assert loop.max_hold_claim(old)  # t=0, never retried again by anyone
     now[0], loop._max_hold_sent = 60.0, 0
-    assert sum(loop.max_hold_claim(k) for k in keys[5:]) == 3  # t=60
-    now[0], loop._max_hold_sent = 700.0, 0
-    won = {k.position_id for k in reversed(keys) if loop.max_hold_claim(k)}
-    assert won == {"P0", "P1", "P2", "P3", "P4"}  # not the newer P5-P7 first
+    assert loop.max_hold_claim(new)
+    now[0], loop._max_hold_sent = 60.0 + MAX_HOLD_CLAIM_TIMEOUT_SECONDS, 0
+    assert loop.max_hold_claim(
+        new
+    )  # its own timeout passed; OLD's claim blocks nothing
 
 
 def test_eviction_and_unfilled_retire_drop_the_claim():
@@ -553,3 +554,29 @@ async def test_arbiter_repeats_a_close_only_through_the_state_check():
     read.return_value = _found("P0")
     await _review(arbiter)
     assert len(_exits(router, enforcer)) == 2  # still open: asked again
+
+
+@pytest.mark.asyncio
+async def test_dead_claim_and_raised_max_hold_do_not_block_an_open_newer_claim():
+    arbiter, loop, router, enforcer = _setup(66.0, [144.0, 144.0, 144.0])
+    now = [0.0]
+    loop._clock = lambda: now[0]
+    loop._open_positions = read = AsyncMock(return_value=_found("P0", "P1", "P2"))
+    await _review(arbiter, "P0")  # t=0, will be dead: closed row, not restored
+    now[0] = 30.0
+    await _review(arbiter, "P1")  # its strategy's max hold is raised later
+    now[0] = 60.0
+    await _review(arbiter, "P2")  # the open, newer one
+    assert len(_exits(router, enforcer)) == 3
+    arbiter._context_builder.build.return_value.strategy_defaults = _defaults(200.0)
+    await _review(arbiter, "P1")  # no longer over its max hold: the claim is dropped
+    assert PositionKey(STRATEGY, "P1") not in loop._max_hold_requested
+    arbiter._context_builder.build.return_value.strategy_defaults = _defaults(66.0)
+    read.return_value = _found("P2")  # P0 and P1 are gone from the store
+    now[0] = 60.0 + MAX_HOLD_CLAIM_TIMEOUT_SECONDS
+    loop._max_hold_sent = 0
+    await _review(arbiter, "P0")
+    await _review(arbiter, "P2")
+    sent = [d.position_id for d in _exits(router, enforcer)]
+    # the dead claim sent nothing more; the open newer one was asked again
+    assert sent == ["P0", "P1", "P2", "P2"]

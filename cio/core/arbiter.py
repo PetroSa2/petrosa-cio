@@ -350,6 +350,7 @@ class SignalArbiter:
             return False
         age_h = loop.max_hold_age_hours(key)
         if age_h is None or age_h < defaults.max_hold_hours:
+            loop.max_hold_forget(key)
             return False
         if not max_hold_enforce_enabled():
             loop.max_hold_log_only(key, age_h, defaults.max_hold_hours)
