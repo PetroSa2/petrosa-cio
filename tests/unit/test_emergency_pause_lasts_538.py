@@ -194,9 +194,9 @@ class World:
             return httpx.Response(200, json={"success": False, "error": {"code": "X"}})
         self.writes.append((str(request.url), body))
         if request.url.host == "realtime":
-            old = self.state or {}
-            if all(old.get(key) == body.get(key) for key in ("state", "expires_at")):
-                return ok(old)  # as the service does: nothing is stored again
+            stored = self.state or {}
+            if all(stored.get(key) == body.get(key) for key in ("state", "expires_at")):
+                return ok(stored)  # as the service does: nothing is stored again
             self.state = {
                 "state": body["state"],
                 "reason": body.get("reason"),
