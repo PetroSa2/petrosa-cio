@@ -1755,8 +1755,10 @@ class OutputRouter:
 
     async def _send_ta_bot_fail_safe_pause(
         self, url: str, reason: str, strategy_id: str, correlation_id: str
-    ) -> None:
+    ) -> bool:
         """Take the strategy off ta-bot's list, as the normal pause does (petrosa-cio#530).
+
+        True when ta-bot accepted it, false also when nothing could be sent.
 
         The list comes from data-manager: ta-bot can answer with a minute-old copy or its built-in list, and
         what is sent here gets saved.
@@ -1776,8 +1778,10 @@ class OutputRouter:
                     str(exc) or type(exc).__name__,
                     extra={"correlation_id": correlation_id},
                 )
-                return
-            await self._send_fail_safe_pause(url, payload, strategy_id, correlation_id)
+                return False
+            return await self._send_fail_safe_pause(
+                url, payload, strategy_id, correlation_id
+            )
 
     async def _send_fail_safe_pause(
         self,

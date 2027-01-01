@@ -218,6 +218,50 @@ async def test_fail_safe_never_sends_an_empty_or_unchanged_list(
     assert f"cio.failure.{TA}" in _subjects(router)
 
 
+def _alerts(router: OutputRouter) -> list[str]:
+    nats: Any = router.nats_client
+    return [
+        json.loads(call.args[1])["message"]
+        for call in nats.publish.await_args_list
+        if call.args[0] == f"alerts.cio.fail_safe.{TA}"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fault", "enabled"),
+    [
+        pytest.param(httpx.Response(503), None, id="list-unreadable"),
+        pytest.param(None, [], id="list-empty"),
+        pytest.param(None, [OTHER, "rsi_extreme_reversal"], id="not-on-the-list"),
+        pytest.param(None, [TA], id="last-one"),
+    ],
+)
+async def test_a_pause_that_was_not_sent_is_told_as_not_confirmed(
+    services: Services, router: OutputRouter, fault: Any, enabled: Any
+) -> None:
+    services.read_fault, services.enabled = fault, enabled
+    assert (
+        await router._send_ta_bot_fail_safe_pause("http://ta-bot/x", "r", TA, "c")
+        is False
+    )
+    await _route(router, ActionType.FAIL_SAFE, TA)
+
+    assert services.writes == []
+    [message] = _alerts(router)
+    assert "was not confirmed. The strategy may still be trading." in message
+
+
+@pytest.mark.asyncio
+async def test_a_pause_ta_bot_accepted_is_told_as_accepted(
+    services: Services, router: OutputRouter
+) -> None:
+    await _route(router, ActionType.FAIL_SAFE, TA)
+
+    [message] = _alerts(router)
+    assert "the service accepted it." in message
+
+
 @pytest.mark.asyncio
 async def test_parameter_change_keeps_the_other_limits(
     services: Services, router: OutputRouter
