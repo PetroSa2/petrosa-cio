@@ -918,6 +918,7 @@ class OutputRouter:
                     target_service == ServiceType.REALTIME_STRATEGIES
                 )
                 use_application_config = target_service == ServiceType.TA_BOT
+                pause_request_built = True
                 if use_lifecycle_endpoint:
                     payload = {
                         "state": "paused",
@@ -968,7 +969,7 @@ class OutputRouter:
                             e,
                             extra={"correlation_id": correlation_id},
                         )
-                        return True
+                        pause_request_built = False
                 else:
                     payload = {
                         "parameters": {"enabled": False},
@@ -987,7 +988,11 @@ class OutputRouter:
                     _pause_already_frozen = bool(
                         self.cache and await self.cache.get(_pause_freeze_key)
                     )
-                if _pause_already_frozen:
+                if not pause_request_built:
+                    # Nothing to send, no freeze and no registry entry: the next
+                    # decision tries again. The audit steps below still run.
+                    pass
+                elif _pause_already_frozen:
                     logger.info(
                         "PAUSE_SKIPPED: strategy %s already frozen — dedup active",
                         strategy_id,

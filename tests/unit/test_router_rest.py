@@ -1519,6 +1519,87 @@ async def test_ta_bot_pauses_are_unaffected_by_the_realtime_shadow_default(caplo
     assert post.await_args.args[0] == "http://ta-bot/api/v1/config/application"
 
 
+def _config_answer(status_code, body):
+    answer = MagicMock(status_code=status_code, text="")
+    answer.json.return_value = body
+    return answer
+
+
+_CONFIG_UNAVAILABLE = {"success": False, "error": {"code": "CONFIG_UNAVAILABLE"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frozen", [None, "LOCKED"])
+@pytest.mark.parametrize(
+    "config_read",
+    [
+        pytest.param(
+            {"return_value": _config_answer(200, _CONFIG_UNAVAILABLE)},
+            id="config-unavailable",
+        ),
+        pytest.param({"return_value": _config_answer(503, {})}, id="status-503"),
+        pytest.param({"side_effect": TimeoutError()}, id="raises"),
+    ],
+)
+async def test_a_pause_keeps_its_audit_record_when_the_config_read_fails(
+    config_read, frozen, caplog
+):
+    registry = AsyncMock()
+    cache = AsyncMock()
+    cache.get = AsyncMock(return_value=frozen)
+    router = _pause_router(None, pause_registry=registry, cache=cache)
+    router.decision_store = MagicMock()
+    with (
+        patch.dict(os.environ, {"DRY_RUN": "false"}),
+        patch.object(
+            router.http_client, "get", new_callable=AsyncMock, **config_read
+        ) as get,
+        patch.object(router.http_client, "post", new_callable=AsyncMock) as post,
+        patch.object(router.http_client, "put", new_callable=AsyncMock) as put,
+    ):
+        handled = await router.route(
+            _pause_context("shooting_star_reversal"), _pause_decision()
+        )
+
+    assert handled is True
+    get.assert_awaited_once()
+    router.vector_client.upsert.assert_awaited_once()
+    audit = router.vector_client.upsert.await_args.kwargs["payload"]
+    assert (audit["event_type"], audit["action"]) == ("decision", "pause_strategy")
+    assert [call.args[0] for call in router.nats_client.publish.await_args_list] == [
+        "cio.decision.audit.pause_strategy"
+    ]
+    router.decision_store.record.assert_called_once()
+
+    post.assert_not_awaited()
+    put.assert_not_awaited()
+    cache.set.assert_not_awaited()
+    registry.record_pause.assert_not_awaited()
+    assert "Failed to build strategy pause payload" in caplog.text
+    assert "SUCCESS: Strategy" not in caplog.text
+    assert "Error applying strategy pause" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_pause_keeps_its_audit_record_when_the_config_read_fails():
+    cache = AsyncMock()
+    cache.get = AsyncMock(return_value=None)
+    router = _pause_router(None, cache=cache)
+    with (
+        patch.dict(os.environ, {"DRY_RUN": "true"}),
+        patch.object(
+            router.http_client,
+            "get",
+            new_callable=AsyncMock,
+            return_value=_config_answer(503, {}),
+        ),
+        patch.object(router.http_client, "post", new_callable=AsyncMock) as post,
+    ):
+        await router.route(_pause_context("shooting_star_reversal"), _pause_decision())
+    router.vector_client.upsert.assert_awaited_once()
+    post.assert_not_awaited()
+
+
 def _ok_put_response():
     put_response = MagicMock(status_code=200, text="")
     put_response.json.return_value = {"success": True}
