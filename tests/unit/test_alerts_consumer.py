@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -179,6 +180,7 @@ async def test_alerts_consumer_starts_and_subscribes():
 async def test_alerts_consumer_stop_unsubscribes():
     nc = _make_nats_client()
     mock_sub = AsyncMock()
+    mock_sub._pending_queue = asyncio.Queue()
     nc.subscribe = AsyncMock(return_value=mock_sub)
     telegram = MagicMock(spec=TelegramChannel)
     telegram.is_configured = True

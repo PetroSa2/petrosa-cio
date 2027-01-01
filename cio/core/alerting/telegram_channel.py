@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any
@@ -11,6 +12,9 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
+MAX_TRIES = 5
+MAX_WAIT_SECONDS = 120
+TRY_SECONDS = 30
 
 
 class TelegramChannel:
@@ -37,6 +41,11 @@ class TelegramChannel:
     async def send(self, text: str, extra: dict[str, Any] | None = None) -> bool:
         """Send *text* to the configured chat. Returns True on HTTP 200.
 
+        Tries again after a 429 (waiting as long as Telegram asks), a 5xx, a timeout or a connection error. The
+        caller waits meanwhile, so messages behind this one do not run into the same limit. It gives up after
+        ``MAX_TRIES`` tries of at most ``TRY_SECONDS`` with waits of at most ``MAX_WAIT_SECONDS`` between them:
+        630 seconds in all.
+
         Never raises — all exceptions are caught, logged, and returned as
         ``False`` so the caller's subscribe loop stays alive.
         """
@@ -53,17 +62,46 @@ class TelegramChannel:
             "text": text,
             "parse_mode": "HTML",
         }
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(url, json=payload)
-            if resp.status_code == 200:
-                return True
-            logger.warning(
-                "telegram_send_failed status=%s body=%s",
-                resp.status_code,
-                resp.text[:200],
-            )
-            return False
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("telegram_send_error exc=%s", exc)
-            return False
+        for attempt in range(1, MAX_TRIES + 1):
+            wait = min(4.0**attempt, MAX_WAIT_SECONDS)
+            try:
+                # The timeout of the HTTP library is per read: a slow trickle would never end.
+                async with (
+                    asyncio.timeout(TRY_SECONDS),
+                    httpx.AsyncClient(timeout=10.0) as client,
+                ):
+                    resp = await client.post(url, json=payload)
+            except (httpx.TransportError, TimeoutError) as exc:
+                failure = f"exc={type(exc).__name__}"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("telegram_send_error exc=%s", exc)
+                return False
+            else:
+                if resp.status_code == 200:
+                    return True
+                failure = f"status={resp.status_code} body={resp.text[:200]}"
+                if resp.status_code == 429:
+                    wait = _named_wait(resp) or wait
+                elif resp.status_code < 500:
+                    break
+            if attempt < MAX_TRIES:
+                logger.warning(
+                    "telegram_send_retry attempt=%s wait_s=%s %s",
+                    attempt,
+                    wait,
+                    failure,
+                )
+                await asyncio.sleep(wait)
+        logger.warning("telegram_send_failed %s", failure)
+        return False
+
+
+def _named_wait(resp: httpx.Response) -> float | None:
+    """The seconds Telegram asks to wait, at most ``MAX_WAIT_SECONDS``; None when it names none."""
+    try:
+        seconds = resp.json()["parameters"]["retry_after"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(seconds, int | float) or not seconds > 0:
+        return None
+    return float(min(seconds, MAX_WAIT_SECONDS))
