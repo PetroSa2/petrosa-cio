@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 _TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
 MAX_TRIES = 5
 MAX_WAIT_SECONDS = 120
+TRY_SECONDS = 30
 
 
 class TelegramChannel:
@@ -41,7 +42,9 @@ class TelegramChannel:
         """Send *text* to the configured chat. Returns True on HTTP 200.
 
         Tries again after a 429 (waiting as long as Telegram asks), a 5xx, a timeout or a connection error. The
-        caller waits meanwhile, so messages behind this one do not run into the same limit.
+        caller waits meanwhile, so messages behind this one do not run into the same limit. It gives up after
+        ``MAX_TRIES`` tries of at most ``TRY_SECONDS`` with waits of at most ``MAX_WAIT_SECONDS`` between them:
+        630 seconds in all.
 
         Never raises — all exceptions are caught, logged, and returned as
         ``False`` so the caller's subscribe loop stays alive.
@@ -60,11 +63,15 @@ class TelegramChannel:
             "parse_mode": "HTML",
         }
         for attempt in range(1, MAX_TRIES + 1):
-            wait = 2.0**attempt
+            wait = min(4.0**attempt, MAX_WAIT_SECONDS)
             try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
+                # The timeout of the HTTP library is per read: a slow trickle would never end.
+                async with (
+                    asyncio.timeout(TRY_SECONDS),
+                    httpx.AsyncClient(timeout=10.0) as client,
+                ):
                     resp = await client.post(url, json=payload)
-            except httpx.TransportError as exc:
+            except (httpx.TransportError, TimeoutError) as exc:
                 failure = f"exc={type(exc).__name__}"
             except Exception as exc:  # noqa: BLE001
                 logger.warning("telegram_send_error exc=%s", exc)

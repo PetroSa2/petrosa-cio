@@ -88,7 +88,8 @@ def _emit_every_case(exported_to: str) -> None:
 
     async def respond(_self: Any, request: httpx.Request) -> httpx.Response:
         if "send_error" in str(request.url):
-            raise httpx.ConnectError(f"cannot reach {request.url}")
+            # not a connection error: that one is tried again and logged by its type only
+            raise httpx.DecodingError(f"cannot reach {request.url}")
         return httpx.Response(200, request=request)
 
     transport: Any = httpx.AsyncHTTPTransport
