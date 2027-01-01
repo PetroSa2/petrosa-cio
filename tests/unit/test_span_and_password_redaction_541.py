@@ -110,6 +110,24 @@ def test_text_without_a_login_is_unchanged(unchanged: str) -> None:
         (r"nats://made\nup@h:4222", "nats://***@h:4222"),
         (r"redis://u:12\rest@h:1", "redis://***@h:1"),
         (r"redis://user:a@b\tmade-up@h", "redis://***@h"),
+        (
+            "http://svc:80/x?mail=a@b.c&url=nats://made-up@h:4222",
+            "http://svc:80/x?mail=a@b.c&url=nats://***@h:4222",
+        ),
+        (
+            "http://svc/users/a@b.c;nats://made-up@h:4222",
+            "http://svc/users/a@b.c;nats://***@h:4222",
+        ),
+        (
+            "http://svc/users/a@b.c|nats://made-up@h:4222",
+            "http://svc/users/a@b.c|nats://***@h:4222",
+        ),
+        (
+            "http://svc/users/a@b.c!ws://made-up@h",
+            "http://svc/users/a@b.c!ws://***@h",
+        ),
+        ("nats://u:pw@a:1|nats://made-up@b:1", "nats://***@a:1|nats://***@b:1"),
+        ("http://u:12/@=://tail@h", "http://u:12/@=://***@h"),
         ("no answer from redis://:made-u", "no answer from redis://***"),
         ("redis://user:made-u", "redis://***"),
         ('{"url":"redis://:made-u","n":1}', '{"url":"redis://***","n":1}'),

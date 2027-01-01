@@ -100,12 +100,16 @@ def _mask_logins(text: str) -> str:
         # ":12" without a host is the start of a password, not a port.
         host_end = start if text.startswith(":", start) else _host_end(text, start)
         end = len(text)
+        login_seen = False
         for mark in _ADDRESS_END.finditer(text, start):
             stop = mark.start()
             if at := text.rfind("@", seen, stop) + 1:
                 host_end = _host_end(text, at)
+                login_seen = True
             seen = stop
             whole = host_end == stop or text[host_end] in "/?#,\\"
+            # A next address after an "@": whatever glues the two, each has its own login.
+            whole = whole or (login_seen and mark.group() == ":")
             if whole or stop > last_at or mark.group().isspace():
                 end = stop
                 break
