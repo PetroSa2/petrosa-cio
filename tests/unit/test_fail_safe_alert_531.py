@@ -108,7 +108,8 @@ async def test_an_accepted_pause_is_told_once(
     assert strategy_id in message
     assert ACCEPTED in message
     assert "Check now whether the strategy is on." in message
-    assert "if it is off, it stays off until a person switches it on." in message
+    assert "stays off until a person switches it on or a later timed pause" in message
+    assert "CIO will not switch it on again" not in message
     assert "Cause: KeyError (CIO log, correlation id correlation-7)" in message
     assert "private detail" not in message
     assert "failure_cause" not in decision.model_dump_json()
@@ -134,6 +135,8 @@ async def test_a_pause_that_did_not_work_is_told_as_such(
     [(_, payload)] = _alerts(router)
     assert NOT_CONFIRMED in payload["message"]
     assert ACCEPTED not in payload["message"]
+    assert "Check now whether the strategy is on." in payload["message"]
+    assert "stays off" not in payload["message"]
 
 
 @pytest.mark.asyncio
@@ -169,6 +172,34 @@ async def test_repeats_are_held_back_but_no_strategy_and_no_change_is(
         router._fail_safe_alerts[key] -= FAIL_SAFE_ALERT_REPEAT_SECONDS
     await _crash(router, REALTIME)
     assert len(_alerts(router)) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_result_that_changes_back_is_told_again(
+    target: Target, router: OutputRouter
+) -> None:
+    for status in (503, 200, 200, 503, 503):
+        target.answer = httpx.Response(status, json={"success": True})
+        await _crash(router, REALTIME)
+
+    told = [ACCEPTED in payload["message"] for _, payload in _alerts(router)]
+    assert told == [False, True, False]
+
+
+@pytest.mark.asyncio
+async def test_free_text_of_the_model_is_not_the_cause(
+    target: Target, router: OutputRouter
+) -> None:
+    crashed = await _crash(router, TA)
+    answered = crashed.model_copy(
+        update={"failure_cause": None, "justification": "edge <0 at size 1234.5 USD"}
+    )
+    await router.route(_context(REALTIME), answered)
+    await _settle()
+
+    _, (_, payload) = _alerts(router)
+    assert "1234.5" not in payload["message"] and "<" not in payload["message"]
+    assert "Cause: not an error, the decision step asked" in payload["message"]
 
 
 @pytest.mark.asyncio

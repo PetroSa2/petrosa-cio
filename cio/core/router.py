@@ -1793,10 +1793,15 @@ class OutputRouter:
         if last is not None and now - last < FAIL_SAFE_ALERT_REPEAT_SECONDS:
             return
         self._fail_safe_alerts[key] = now
+        # A changed result is always told, also when it changes back: the last message read is the newest result.
+        self._fail_safe_alerts.pop((strategy_id, not accepted), None)
         result = (
-            "CIO sent an emergency pause and the service accepted it."
+            "CIO sent an emergency pause and the service accepted it. Check now whether the strategy is on. "
+            "This pause has no end time: if the strategy is off, it stays off until a person switches it on or a "
+            "later timed pause replaces this one."
             if accepted
-            else "CIO wanted an emergency pause, but it was not confirmed. The strategy may still be trading."
+            else "CIO wanted an emergency pause, but it was not confirmed. The strategy may still be trading. "
+            "Check now whether the strategy is on."
         )
         sent = await publish_fr66_alert(
             self.nats_client,
@@ -1806,9 +1811,8 @@ class OutputRouter:
                 strategy_id=strategy_id,
                 decision_id=decision_id,
                 justification=(
-                    f"{result} Check now whether the strategy is on. CIO will not switch it on again: if it is "
-                    "off, it stays off until a person switches it on. "
-                    f"Cause: {decision.failure_cause or decision.justification or 'unknown'} "
+                    f"{result} "
+                    f"Cause: {decision.failure_cause or 'not an error, the decision step asked for the pause'} "
                     f"(CIO log, correlation id {correlation_id})."
                 ),
             ),
