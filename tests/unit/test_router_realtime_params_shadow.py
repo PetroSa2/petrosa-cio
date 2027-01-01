@@ -5,6 +5,7 @@ import os
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from cio.core.router import OutputRouter
@@ -159,7 +160,11 @@ async def test_ta_bot_param_changes_are_unchanged_in_every_mode(mode):
         with patch.object(router.http_client, "post", new_callable=AsyncMock) as post:
             post.return_value.status_code = 200
             post.return_value.json.return_value = {"success": True}
-            await router.route(_context(TA_BOT), _decision())
+            with patch.object(router.http_client, "get", new_callable=AsyncMock) as get:
+                get.return_value = httpx.Response(
+                    200, json={"data": {"parameters": {"leverage": 3}}}
+                )
+                await router.route(_context(TA_BOT), _decision())
     post.assert_awaited_once()
     assert post.call_args.args[0] == f"http://ta-bot/api/v1/strategies/{TA_BOT}/config"
     cache.set.assert_awaited_with(f"cio:freeze:{TA_BOT}", "LOCKED", ttl=1800)
