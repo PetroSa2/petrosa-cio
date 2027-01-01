@@ -27,7 +27,7 @@ _SCHEME_END = re.compile(r":(?:\\{0,8}/){2}")
 _HOST = re.compile(r"(?:\[[^\]\s@]{0,60}\]|[\w.\-]{0,253})(?::\d{1,5})?")
 # Where an address may end: these characters can also be a raw part of a password.
 _ADDRESS_END = re.compile(
-    r"""\s|\\{0,8}["'](?=[\s,:;)\]}>"'\\]|$)|</|>(?=[\s,:;)\]}<"'\\]|$)|\\[nrt]|:(?=\\{0,8}/\\{0,8}/)"""
+    r"""\s|\\{0,8}["'](?=[\s,:;)\]}>"'\\]|$)|</|>(?=[\s,:;)\]}<"'\\]|$)|:(?=\\{0,8}/\\{0,8}/)"""
 )
 _LOGIN_THEN_QUERY = re.compile(r"@[\w.\-]{1,253}(?::\d{1,5})?/[^@?#]*[?#]")
 _ADDRESS_CREDENTIALS = (
