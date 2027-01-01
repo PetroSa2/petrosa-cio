@@ -93,6 +93,8 @@ class DecisionResult(BaseModel):
     # The position an EXIT_NOW is for (max-hold close). Not part of the model dump: the router adds it to the
     # exit_now message only, so every other subject is unchanged.
     position_id: str | None = Field(default=None, exclude=True)
+    # The error type behind a FAIL_SAFE, for the operator alert only; not part of the model dump either.
+    failure_cause: str | None = Field(default=None, exclude=True)
 
 
 # SAFE_DEFAULTS: Authoritative source for parse failure fallbacks
