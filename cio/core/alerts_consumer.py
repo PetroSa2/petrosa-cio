@@ -13,7 +13,9 @@ Each matching message is decoded as JSON, formatted as a human-readable
 Telegram notification, and forwarded best-effort via
 :class:`cio.core.alerting.telegram_channel.TelegramChannel`. Failures
 are logged and counted but never raised — the NATS subscriber must not
-crash due to a Telegram hiccup.
+crash due to a Telegram hiccup. Alerts are sent one after the other: while
+one waits for Telegram, the next ones wait in the NATS client's queue for
+this subscription, and other subscriptions go on.
 """
 
 from __future__ import annotations
@@ -142,4 +144,6 @@ class AlertsConsumer:
         if ok:
             logger.info("alerts_consumer.forwarded subject=%s", subject)
         else:
-            logger.warning("alerts_consumer.forward_failed subject=%s", subject)
+            # Given up for good; without a configured chat there was nothing to give up.
+            level = logging.ERROR if self._telegram.is_configured else logging.WARNING
+            logger.log(level, "alerts_consumer.forward_failed subject=%s", subject)
