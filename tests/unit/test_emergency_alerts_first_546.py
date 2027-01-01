@@ -53,7 +53,8 @@ class World:
         self, _subject: str, cb: Callable[[Msg], Awaitable[None]]
     ) -> Any:
         """As NATS does it: the next message only when the callback has returned."""
-        self.queue = queue = asyncio.Queue()
+        queue: asyncio.Queue[Msg] = asyncio.Queue()
+        self.queue = queue
 
         async def pump() -> None:
             while True:
