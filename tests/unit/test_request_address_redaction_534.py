@@ -357,19 +357,25 @@ def test_inner_errors_of_a_group_stay_readable_and_masked(factory: Any) -> None:
     assert "ConnectionError: https://api.telegram.org/bot***/sendMessage" in text
 
 
-def test_message_is_kept_when_only_the_exception_cannot_be_masked(factory: Any) -> None:
+@pytest.mark.parametrize(
+    ("argument", "shown"),
+    [
+        (address("x"), "https://api.telegram.org/bot***/sendMessage"),
+        ("no secret", "no secret"),
+    ],
+)
+def test_message_is_kept_when_only_the_exception_cannot_be_masked(
+    factory: Any, argument: str, shown: str
+) -> None:
     class Unprintable(Exception):
         def __str__(self) -> str:
             raise RuntimeError(address("x"))
 
     error = Unprintable()
     error.__cause__ = ValueError(address("x"))
-    record = _record(
-        factory, "100%% of %s", (address("x"),), (Unprintable, error, None)
-    )
+    record = _record(factory, "100%% of %s", (argument,), (Unprintable, error, None))
     assert record.getMessage() == (
-        "100% of https://api.telegram.org/bot***/sendMessage"
-        " [exception withheld, masking failed: RuntimeError]"
+        f"100% of {shown} [exception withheld, masking failed: RuntimeError]"
     )
     assert record.exc_info is None
 
