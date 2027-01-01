@@ -99,6 +99,28 @@ def router(services: Services) -> OutputRouter:
     return made
 
 
+def _decision(
+    action: ActionType = ActionType.FAIL_SAFE, **extra: Any
+) -> DecisionResult:
+    return DecisionResult(
+        hard_blocked=False,
+        ev_passes=True,
+        cost_viable=True,
+        regime_confidence=ConfidenceLevel.HIGH,
+        regime_fit=RegimeFit.GOOD,
+        strategy_health=HealthStatus.HEALTHY,
+        activation_recommendation=ActivationRecommendation.RUN,
+        action=action,
+        justification="crash",
+        thought_trace="test",
+        **extra,
+    )
+
+
+async def _answer(value: Any) -> Any:
+    return value
+
+
 async def _route(
     router: OutputRouter, action: ActionType, strategy_id: str, **extra: Any
 ) -> None:
@@ -107,22 +129,7 @@ async def _route(
     context.decision_id = "decision"
     context.correlation_id = "correlation"
     context.trigger_payload = {"symbol": "BTCUSDT"}
-    await router.route(
-        context,
-        DecisionResult(
-            hard_blocked=False,
-            ev_passes=True,
-            cost_viable=True,
-            regime_confidence=ConfidenceLevel.HIGH,
-            regime_fit=RegimeFit.GOOD,
-            strategy_health=HealthStatus.HEALTHY,
-            activation_recommendation=ActivationRecommendation.RUN,
-            action=action,
-            justification="crash",
-            thought_trace="test",
-            **extra,
-        ),
-    )
+    await router.route(context, _decision(action, **extra))
     for _ in range(50):
         await asyncio.sleep(0)
 
@@ -214,7 +221,8 @@ async def test_fail_safe_never_sends_an_empty_or_unchanged_list(
     await _route(router, ActionType.FAIL_SAFE, TA)
 
     assert services.writes == []
-    assert any("FAILED_TO_APPLY" in line for line in _problems(caplog, TA))
+    reason = "FAIL_SAFE_ALREADY_OFF" if enabled == [OTHER] else "FAILED_TO_APPLY"
+    assert any(reason in line for line in _problems(caplog, TA))
     assert f"cio.failure.{TA}" in _subjects(router)
 
 
@@ -233,7 +241,6 @@ def _alerts(router: OutputRouter) -> list[str]:
     [
         pytest.param(httpx.Response(503), None, id="list-unreadable"),
         pytest.param(None, [], id="list-empty"),
-        pytest.param(None, [OTHER, "rsi_extreme_reversal"], id="not-on-the-list"),
         pytest.param(None, [TA], id="last-one"),
     ],
 )
@@ -260,6 +267,117 @@ async def test_a_pause_ta_bot_accepted_is_told_as_accepted(
 
     [message] = _alerts(router)
     assert "the service accepted it." in message
+
+
+TOLD = {
+    "accepted": "the service accepted it.",
+    "not confirmed": "was not confirmed. The strategy may still be trading.",
+    "already off": "is already off ta-bot's list, so nothing was sent.",
+}
+
+
+def _told(router: OutputRouter) -> list[str]:
+    """Which result each message names; exactly one each."""
+    found = []
+    for message in _alerts(router):
+        [name] = [name for name, text in TOLD.items() if text in message]
+        found.append(name)
+    return found
+
+
+async def _pause(
+    services: Services, router: OutputRouter, enabled: Any, fault: Any = None
+) -> None:
+    services.enabled, services.read_fault = enabled, fault
+    await _route(router, ActionType.FAIL_SAFE, TA)
+
+
+ON, OFF = [TA, OTHER, "rsi_extreme_reversal"], [OTHER, "rsi_extreme_reversal"]
+DOWN = httpx.Response(503)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("steps", "told"),
+    [
+        pytest.param([(ON, None), (OFF, None)], ["accepted"], id="after-accepted"),
+        pytest.param(
+            [(ON, DOWN), (OFF, None), (OFF, None)],
+            ["not confirmed", "already off"],
+            id="after-not-confirmed",
+        ),
+        pytest.param([(OFF, None), (OFF, None)], ["already off"], id="nothing-before"),
+        pytest.param(
+            [(ON, None), (OFF, None), (ON, DOWN)],
+            ["accepted", "not confirmed"],
+            id="put-back-then-failed",
+        ),
+        pytest.param(
+            [(ON, DOWN), (OFF, None), (ON, DOWN)],
+            ["not confirmed", "already off", "not confirmed"],
+            id="failed-again",
+        ),
+        pytest.param(
+            [(ON, None), (ON, DOWN), (OFF, None), (ON, None)],
+            ["accepted", "not confirmed", "already off", "accepted"],
+            id="every-change",
+        ),
+    ],
+)
+async def test_already_off_is_its_own_result(
+    services: Services, router: OutputRouter, steps: Any, told: list[str]
+) -> None:
+    for enabled, fault in steps:
+        await _pause(services, router, enabled, fault)
+
+    assert _told(router) == told
+
+
+@pytest.mark.asyncio
+async def test_already_off_is_told_when_the_accepted_message_was_lost(
+    services: Services, router: OutputRouter
+) -> None:
+    nats: Any = router.nats_client
+    nats.publish.side_effect = RuntimeError("alert path down")
+    await router._alert_fail_safe(
+        asyncio.create_task(_answer(True)), TA, _decision(), "d", "c"
+    )
+    nats.publish.side_effect = None
+    nats.publish.reset_mock()
+    await _pause(services, router, OFF)
+
+    assert _told(router) == ["already off"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_accepted_message_does_not_silence_after_a_newer_failure(
+    services: Services, router: OutputRouter
+) -> None:
+    gate = asyncio.Event()
+
+    async def publish(subject: str, body: bytes, **_: Any) -> None:
+        if b"accepted" in body and subject.startswith("alerts."):
+            await gate.wait()
+
+    nats: Any = router.nats_client
+    nats.publish.side_effect = publish
+    await _pause(services, router, ON)
+    await _pause(services, router, ON, DOWN)
+    gate.set()
+    await _pause(services, router, OFF)
+
+    assert sorted(_told(router)) == ["accepted", "already off", "not confirmed"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_answer_is_told_as_not_confirmed(router: OutputRouter) -> None:
+    for answer in (None, "something else", 1):
+        router._fail_safe_alerts.clear()
+        await router._alert_fail_safe(
+            asyncio.create_task(_answer(answer)), TA, _decision(), "d", "c"
+        )
+
+    assert _told(router) == ["not confirmed"] * 3
 
 
 @pytest.mark.asyncio
