@@ -26,6 +26,7 @@ pytestmark = pytest.mark.asyncio
 
 SUBJECT = "alerts.cio.fail_safe_pause"
 Answer = httpx.Response | Exception
+_real_sleep = asyncio.sleep
 
 
 class FakeTelegram:
@@ -332,6 +333,12 @@ def deliver(sub: Subscription, subject: str, text: str) -> None:
     sub._pending_queue.put_nowait(Msg(_client=MagicMock(), subject=subject, data=data))
 
 
+async def arrived(telegram: FakeTelegram, count: int) -> None:
+    async with asyncio.timeout(2):
+        while len(telegram.arrived) < count:
+            await _real_sleep(0)
+
+
 @pytest.mark.parametrize("connection_lost", [False, True])
 async def test_alerts_still_waiting_at_a_stop_are_named(
     telegram: FakeTelegram, caplog: pytest.LogCaptureFixture, connection_lost: bool
@@ -377,7 +384,7 @@ async def test_stop_with_nothing_waiting_is_silent(
     with caplog.at_level(logging.INFO):
         await consumer.start()
         deliver(nats.subscriptions[0], SUBJECT, "sent")
-        await asyncio.wait_for(nats.subscriptions[0]._pending_queue.join(), 2)
+        await arrived(telegram, 1)
         await consumer.stop()
 
     assert len(telegram.arrived) == 1
@@ -415,7 +422,7 @@ async def test_signals_and_new_alerts_go_on_while_an_alert_waits(
             assert telegram.arrived == []
 
             go_on.set()
-            await asyncio.wait_for(alerts._pending_queue.join(), 2)
+            await arrived(telegram, 2)
         finally:
             nats.close()
 

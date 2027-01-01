@@ -13,9 +13,9 @@ Each matching message is decoded as JSON, formatted as a human-readable
 Telegram notification, and forwarded best-effort via
 :class:`cio.core.alerting.telegram_channel.TelegramChannel`. Failures
 are logged and counted but never raised — the NATS subscriber must not
-crash due to a Telegram hiccup. Alerts are sent one after the other: while
-one waits for Telegram, the next ones wait in the NATS client's queue for
-this subscription, and other subscriptions go on.
+crash due to a Telegram hiccup. One task sends the alerts, one after the
+other: first every alert about an emergency pause, then the oldest of the
+others. An emergency alert also goes out between two tries of another alert.
 """
 
 from __future__ import annotations
@@ -23,17 +23,22 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import deque
 from typing import TYPE_CHECKING
 
 from cio.core.alerting.telegram_channel import TelegramChannel
 from cio.core.metrics import meter, nats_metrics_callback
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from nats.aio.client import Client as NATS
+    from nats.aio.msg import Msg
 
 logger = logging.getLogger(__name__)
 
 ALERTS_SUBJECT_PATTERN = "alerts.>"
+_EMERGENCY_PREFIX = "alerts.cio.fail_safe."
 
 _received = meter.create_counter(
     "cio_alerts_consumer_received_total",
@@ -86,6 +91,10 @@ class AlertsConsumer:
         self._meter_provider = meter_provider
         self._telegram = telegram if telegram is not None else TelegramChannel()
         self._subscription = None
+        self._urgent: deque[Msg] = deque()
+        self._others: deque[Msg] = deque()
+        self._arrived = asyncio.Event()
+        self._sender: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         # Exported from the start, so that "none failed" differs from "no data".
@@ -93,11 +102,14 @@ class AlertsConsumer:
         self._subscription = await self._nc.subscribe(
             ALERTS_SUBJECT_PATTERN,
             cb=nats_metrics_callback(
-                self._handle_message,
+                self._take,
                 environment=self._environment,
                 meter_provider=self._meter_provider,
             ),
         )
+        # Started again after a reconnect: the sender still runs.
+        if self._sender is None or self._sender.done():
+            self._sender = asyncio.create_task(self._send_all())
         if not self._telegram.is_configured:
             logger.warning(
                 "alerts_consumer: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set — "
@@ -120,28 +132,56 @@ class AlertsConsumer:
             while not waiting.empty():
                 self._lost_at_stop(waiting.get_nowait().subject)
             self._subscription = None
+        if self._sender is not None:
+            self._sender.cancel()
+            await asyncio.wait([self._sender])  # it names the alert it was sending
+            self._sender = None
+        for waiting_here in (self._urgent, self._others):
+            while waiting_here:
+                self._lost_at_stop(waiting_here.popleft().subject)
+
+    async def _take(self, msg: Msg) -> None:
+        urgent = msg.subject.startswith(_EMERGENCY_PREFIX)
+        (self._urgent if urgent else self._others).append(msg)
+        self._arrived.set()
+
+    async def _send_all(self) -> None:
+        while True:
+            await self._send_urgent()
+            if self._others:
+                await self._handle_message(
+                    self._others.popleft(), between_tries=self._send_urgent
+                )
+            else:
+                self._arrived.clear()
+                await self._arrived.wait()
+
+    async def _send_urgent(self) -> None:
+        while self._urgent:
+            await self._handle_message(self._urgent.popleft())
 
     def _lost_at_stop(self, subject: str) -> None:
         if self._telegram.is_configured:
             _forwarded.add(1, {"result": "failed"})
             logger.error("alerts_consumer.lost_at_stop subject=%s", subject)
 
-    async def _handle_message(self, msg) -> None:
+    async def _handle_message(
+        self, msg: Msg, between_tries: Callable[[], Awaitable[None]] | None = None
+    ) -> None:
         subject = msg.subject
         _received.add(1, {"subject_prefix": _subject_prefix(subject)})
 
         try:
-            payload = json.loads(msg.data.decode())
-        except (json.JSONDecodeError, AttributeError) as exc:
+            text = _format_telegram_message(subject, json.loads(msg.data.decode()))
+        except Exception as exc:  # noqa: BLE001 — would end the task that sends every alert
             logger.warning(
                 "alerts_consumer.parse_error subject=%s error=%s", subject, exc
             )
             _forwarded.add(1, {"result": "parse_error"})
             return
 
-        text = _format_telegram_message(subject, payload)
         try:
-            ok = await self._telegram.send(text)
+            ok = await self._telegram.send(text, between_tries=between_tries)
         except asyncio.CancelledError:
             self._lost_at_stop(subject)
             raise
