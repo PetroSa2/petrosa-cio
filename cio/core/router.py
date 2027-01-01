@@ -240,6 +240,7 @@ class OutputRouter:
         evaluator_subscriber: Any = None,
         position_review_loop: "PositionReviewLoop | None" = None,
         decision_log: Any | None = None,
+        data_manager_url: str | None = None,
     ):
         self.nats_client = nats_client
         self.vector_client = vector_client
@@ -254,6 +255,13 @@ class OutputRouter:
         self.realtime_strategies_url = realtime_strategies_url or os.getenv(
             "REALTIME_STRATEGIES_URL", ""
         )
+        self.data_manager_url = (
+            data_manager_url
+            or os.getenv("DATA_MANAGER_URL")
+            or "http://petrosa-data-manager:80"
+        )
+        # One fail-safe pause at a time: each one reads the strategy list and writes it back.
+        self._fail_safe_lock = asyncio.Lock()
         self.realtime_pause_mode = self._realtime_mode("CIO_REALTIME_PAUSE_MODE")
         # CIO_REALTIME_PARAMS_MODE: the same shadow/apply switch for MODIFY_PARAMS aimed at realtime strategies
         # (default shadow: log what would change, no HTTP call, no freeze key).
@@ -799,6 +807,12 @@ class OutputRouter:
                     )
                 else:
                     try:
+                        if routing_target == ServiceType.TA_BOT and params_dict:
+                            # The config POST replaces everything stored (petrosa-cio#530).
+                            payload["parameters"] = {
+                                **await self._stored_parameters(strategy_id),
+                                **params_dict,
+                            }
                         response = await self.http_client.post(url, json=payload)
 
                         # petrosa-cio#214 (defect 4): a 2xx status does not
@@ -866,8 +880,9 @@ class OutputRouter:
                                 )
                     except Exception as e:
                         logger.error(
-                            "Error applying parameter change via REST: %s",
-                            str(e),
+                            "Error applying parameter change via REST: %s (strategy %s)",
+                            str(e) or type(e).__name__,
+                            strategy_id,
                             extra={"correlation_id": correlation_id},
                         )
 
@@ -939,24 +954,8 @@ class OutputRouter:
                 elif use_application_config:
                     try:
                         application_url = f"{base_url}/api/v1/config/application"
-                        current_response = await self.http_client.get(application_url)
-                        current_failed, current_error = self._response_reports_failure(
-                            current_response
-                        )
-                        if current_response.status_code >= 400 or current_failed:
-                            raise RuntimeError(
-                                "failed to read target application config: "
-                                f"status={current_response.status_code}, "
-                                f"error={current_error}"
-                            )
-                        current_body = current_response.json()
-                        current_config = (
-                            current_body.get("data", {})
-                            if isinstance(current_body, dict)
-                            else {}
-                        )
                         payload = build_ta_bot_pause_payload(
-                            current_config,
+                            await self._application_config(application_url),
                             strategy_id,
                             "CIO_PAUSE: "
                             + (decision.justification or "automated pause"),
@@ -1233,29 +1232,29 @@ class OutputRouter:
                 use_lifecycle_endpoint = (
                     target_service == ServiceType.REALTIME_STRATEGIES
                 )
-                if use_lifecycle_endpoint:
-                    url = f"{base_url}/api/v1/strategies/{strategy_id}/state"
-                    payload = {
-                        "state": "paused",
-                        "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
-                        "reason": "CRITICAL_FAIL_SAFE: "
-                        + (decision.justification or "system failure"),
-                    }
-                    method = "PUT"
-                else:
-                    url = f"{base_url}/api/v1/strategies/{strategy_id}/config"
-                    payload = {
-                        "parameters": {"enabled": False},
-                        "changed_by": f"petrosa-cio:{strategy_id}",
-                        "reason": "CRITICAL_FAIL_SAFE: "
-                        + (decision.justification or "system failure"),
-                        "validate_only": False,
-                    }
-                    method = "POST"
+                reason = "CRITICAL_FAIL_SAFE: " + (
+                    decision.justification or "system failure"
+                )
                 if not is_dry_run:
-                    fail_safe_task = self._send_fail_safe_pause(
-                        url, payload, strategy_id, correlation_id, method
-                    )
+                    if use_lifecycle_endpoint:
+                        fail_safe_task = self._send_fail_safe_pause(
+                            f"{base_url}/api/v1/strategies/{strategy_id}/state",
+                            {
+                                "state": "paused",
+                                "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
+                                "reason": reason,
+                            },
+                            strategy_id,
+                            correlation_id,
+                            "PUT",
+                        )
+                    else:
+                        fail_safe_task = self._send_ta_bot_fail_safe_pause(
+                            f"{base_url}/api/v1/config/application",
+                            reason,
+                            strategy_id,
+                            correlation_id,
+                        )
                     try:
                         # We don't await here to not block the NATS publish
                         asyncio.create_task(fail_safe_task)
@@ -1704,6 +1703,66 @@ class OutputRouter:
             VALIDATION_ERROR_FREEZE_TTL_SECONDS,
             extra={"correlation_id": correlation_id},
         )
+
+    async def _stored_parameters(self, strategy_id: str) -> dict[str, Any]:
+        """A strategy's stored settings; raises when they cannot be read or there are none (petrosa-cio#530).
+
+        Nothing stored also raises: data-manager can answer a failed read that way, and a change worked out
+        from CIO's fallback values must not become the only stored setting.
+        """
+        response = await self.http_client.get(
+            f"{self.data_manager_url}/api/v1/config/strategies/{strategy_id}"
+        )
+        failed, error = self._response_reports_failure(response)
+        if response.status_code >= 400 or failed:
+            raise RuntimeError(
+                "failed to read stored strategy settings: "
+                f"status={response.status_code}, error={error}"
+            )
+        body = response.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        stored = data.get("parameters") if isinstance(data, dict) else None
+        if not isinstance(stored, dict) or not stored:
+            raise RuntimeError("no stored strategy settings to keep")
+        return stored
+
+    async def _application_config(self, application_url: str) -> dict[str, Any]:
+        """The ta-bot application settings; raises when they cannot be read."""
+        response = await self.http_client.get(application_url)
+        failed, error = self._response_reports_failure(response)
+        if response.status_code >= 400 or failed:
+            raise RuntimeError(
+                "failed to read target application config: "
+                f"status={response.status_code}, error={error}"
+            )
+        body = response.json()
+        return body.get("data", {}) if isinstance(body, dict) else {}
+
+    async def _send_ta_bot_fail_safe_pause(
+        self, url: str, reason: str, strategy_id: str, correlation_id: str
+    ) -> None:
+        """Take the strategy off ta-bot's list, as the normal pause does (petrosa-cio#530).
+
+        The list comes from data-manager: ta-bot can answer with a minute-old copy or its built-in list, and
+        what is sent here gets saved.
+        """
+        async with self._fail_safe_lock:
+            try:
+                config = await self._application_config(
+                    f"{self.data_manager_url}/api/v1/config/application"
+                )
+                payload = build_ta_bot_pause_payload(config, strategy_id, reason)
+                if strategy_id not in config.get("enabled_strategies", []):
+                    raise ValueError("strategy is not on the stored list")
+            except Exception as exc:
+                logger.error(
+                    "FAILED_TO_APPLY fail-safe strategy pause for %s: %s",
+                    strategy_id,
+                    str(exc) or type(exc).__name__,
+                    extra={"correlation_id": correlation_id},
+                )
+                return
+            await self._send_fail_safe_pause(url, payload, strategy_id, correlation_id)
 
     async def _send_fail_safe_pause(
         self,
