@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Coroutine
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -38,6 +39,8 @@ from cio.output.translator import TradeEngineTranslator
 VALIDATION_ERROR_FREEZE_TTL_SECONDS = 300
 # The same emergency pause with the same result is told once in this time; every other strategy gets its own.
 FAIL_SAFE_ALERT_REPEAT_SECONDS = 1800
+# Third result of an emergency pause, next to accepted (True) and not confirmed (False).
+ALREADY_OFF = "already off the list"
 DRAWDOWN_LIFECYCLE_SAVE_ATTEMPTS = 3
 DRAWDOWN_LIFECYCLE_SAVE_BACKOFF_SECONDS = 0.1
 
@@ -243,6 +246,7 @@ class OutputRouter:
         evaluator_subscriber: Any = None,
         position_review_loop: "PositionReviewLoop | None" = None,
         decision_log: Any | None = None,
+        data_manager_url: str | None = None,
     ):
         self.nats_client = nats_client
         self.vector_client = vector_client
@@ -257,9 +261,18 @@ class OutputRouter:
         self.realtime_strategies_url = realtime_strategies_url or os.getenv(
             "REALTIME_STRATEGIES_URL", ""
         )
+        self.data_manager_url = (
+            data_manager_url
+            or os.getenv("DATA_MANAGER_URL")
+            or "http://petrosa-data-manager:80"
+        )
+        # One fail-safe pause at a time: each one reads the strategy list and writes it back.
+        self._fail_safe_lock = asyncio.Lock()
         self.realtime_pause_mode = self._realtime_mode("CIO_REALTIME_PAUSE_MODE")
         # When each emergency-pause alert was last sent, per strategy and result (petrosa-cio#531).
-        self._fail_safe_alerts: dict[tuple[str, bool], float] = {}
+        self._fail_safe_alerts: dict[tuple[str, bool | str], float] = {}
+        # Strategies whose last told result is an accepted pause.
+        self._fail_safe_told_accepted: set[str] = set()
         # CIO_REALTIME_PARAMS_MODE: the same shadow/apply switch for MODIFY_PARAMS aimed at realtime strategies
         # (default shadow: log what would change, no HTTP call, no freeze key).
         self.realtime_params_mode = self._realtime_mode("CIO_REALTIME_PARAMS_MODE")
@@ -804,6 +817,12 @@ class OutputRouter:
                     )
                 else:
                     try:
+                        if routing_target == ServiceType.TA_BOT and params_dict:
+                            # The config POST replaces everything stored (petrosa-cio#530).
+                            payload["parameters"] = {
+                                **await self._stored_parameters(strategy_id),
+                                **params_dict,
+                            }
                         response = await self.http_client.post(url, json=payload)
 
                         # petrosa-cio#214 (defect 4): a 2xx status does not
@@ -871,8 +890,9 @@ class OutputRouter:
                                 )
                     except Exception as e:
                         logger.error(
-                            "Error applying parameter change via REST: %s",
-                            str(e),
+                            "Error applying parameter change via REST: %s (strategy %s)",
+                            str(e) or type(e).__name__,
+                            strategy_id,
                             extra={"correlation_id": correlation_id},
                         )
 
@@ -944,24 +964,8 @@ class OutputRouter:
                 elif use_application_config:
                     try:
                         application_url = f"{base_url}/api/v1/config/application"
-                        current_response = await self.http_client.get(application_url)
-                        current_failed, current_error = self._response_reports_failure(
-                            current_response
-                        )
-                        if current_response.status_code >= 400 or current_failed:
-                            raise RuntimeError(
-                                "failed to read target application config: "
-                                f"status={current_response.status_code}, "
-                                f"error={current_error}"
-                            )
-                        current_body = current_response.json()
-                        current_config = (
-                            current_body.get("data", {})
-                            if isinstance(current_body, dict)
-                            else {}
-                        )
                         payload = build_ta_bot_pause_payload(
-                            current_config,
+                            await self._application_config(application_url),
                             strategy_id,
                             "CIO_PAUSE: "
                             + (decision.justification or "automated pause"),
@@ -1221,7 +1225,7 @@ class OutputRouter:
             dispatch_tasks_data.append(
                 (f"cio.failure.{strategy_id}", decision.model_dump_json().encode())
             )
-            pause_task: asyncio.Task[bool] | None = None
+            pause_task: asyncio.Task[bool | str] | None = None
             # 2. Trigger Strategy Pause via REST (Double-lock). petrosa-cio#200:
             # skip the REST call (rather than guessing a target) when the
             # strategy can't be routed — the NATS failure signal above still
@@ -1239,29 +1243,30 @@ class OutputRouter:
                 use_lifecycle_endpoint = (
                     target_service == ServiceType.REALTIME_STRATEGIES
                 )
-                if use_lifecycle_endpoint:
-                    url = f"{base_url}/api/v1/strategies/{strategy_id}/state"
-                    payload = {
-                        "state": "paused",
-                        "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
-                        "reason": "CRITICAL_FAIL_SAFE: "
-                        + (decision.justification or "system failure"),
-                    }
-                    method = "PUT"
-                else:
-                    url = f"{base_url}/api/v1/strategies/{strategy_id}/config"
-                    payload = {
-                        "parameters": {"enabled": False},
-                        "changed_by": f"petrosa-cio:{strategy_id}",
-                        "reason": "CRITICAL_FAIL_SAFE: "
-                        + (decision.justification or "system failure"),
-                        "validate_only": False,
-                    }
-                    method = "POST"
+                reason = "CRITICAL_FAIL_SAFE: " + (
+                    decision.justification or "system failure"
+                )
                 if not is_dry_run:
-                    fail_safe_task = self._send_fail_safe_pause(
-                        url, payload, strategy_id, correlation_id, method
-                    )
+                    fail_safe_task: Coroutine[Any, Any, bool | str]
+                    if use_lifecycle_endpoint:
+                        fail_safe_task = self._send_fail_safe_pause(
+                            f"{base_url}/api/v1/strategies/{strategy_id}/state",
+                            {
+                                "state": "paused",
+                                "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
+                                "reason": reason,
+                            },
+                            strategy_id,
+                            correlation_id,
+                            "PUT",
+                        )
+                    else:
+                        fail_safe_task = self._send_ta_bot_fail_safe_pause(
+                            f"{base_url}/api/v1/config/application",
+                            reason,
+                            strategy_id,
+                            correlation_id,
+                        )
                     try:
                         # We don't await here to not block the NATS publish
                         pause_task = asyncio.create_task(fail_safe_task)
@@ -1720,6 +1725,78 @@ class OutputRouter:
             extra={"correlation_id": correlation_id},
         )
 
+    async def _stored_parameters(self, strategy_id: str) -> dict[str, Any]:
+        """A strategy's stored settings; raises when they cannot be read or there are none (petrosa-cio#530).
+
+        Nothing stored also raises: data-manager can answer a failed read that way, and a change worked out
+        from CIO's fallback values must not become the only stored setting.
+        """
+        response = await self.http_client.get(
+            f"{self.data_manager_url}/api/v1/config/strategies/{strategy_id}"
+        )
+        failed, error = self._response_reports_failure(response)
+        if response.status_code >= 400 or failed:
+            raise RuntimeError(
+                "failed to read stored strategy settings: "
+                f"status={response.status_code}, error={error}"
+            )
+        body = response.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        stored = data.get("parameters") if isinstance(data, dict) else None
+        if not isinstance(stored, dict) or not stored:
+            raise RuntimeError("no stored strategy settings to keep")
+        return stored
+
+    async def _application_config(self, application_url: str) -> dict[str, Any]:
+        """The ta-bot application settings; raises when they cannot be read."""
+        response = await self.http_client.get(application_url)
+        failed, error = self._response_reports_failure(response)
+        if response.status_code >= 400 or failed:
+            raise RuntimeError(
+                "failed to read target application config: "
+                f"status={response.status_code}, error={error}"
+            )
+        body = response.json()
+        return body.get("data", {}) if isinstance(body, dict) else {}
+
+    async def _send_ta_bot_fail_safe_pause(
+        self, url: str, reason: str, strategy_id: str, correlation_id: str
+    ) -> bool | str:
+        """Take the strategy off ta-bot's list, as the normal pause does (petrosa-cio#530).
+
+        True when ta-bot accepted it, ``ALREADY_OFF`` when the stored list was read and does not name the
+        strategy, false in every other case.
+
+        The list comes from data-manager: ta-bot can answer with a minute-old copy or its built-in list, and
+        what is sent here gets saved.
+        """
+        async with self._fail_safe_lock:
+            try:
+                config = await self._application_config(
+                    f"{self.data_manager_url}/api/v1/config/application"
+                )
+                payload = build_ta_bot_pause_payload(config, strategy_id, reason)
+                if not config.get("enabled_strategies"):
+                    raise ValueError("the stored list is empty")
+            except Exception as exc:
+                logger.error(
+                    "FAILED_TO_APPLY fail-safe strategy pause for %s: %s",
+                    strategy_id,
+                    str(exc) or type(exc).__name__,
+                    extra={"correlation_id": correlation_id},
+                )
+                return False
+            if strategy_id not in config["enabled_strategies"]:
+                logger.warning(
+                    "FAIL_SAFE_ALREADY_OFF %s is not on the stored list, nothing sent",
+                    strategy_id,
+                    extra={"correlation_id": correlation_id},
+                )
+                return ALREADY_OFF
+            return await self._send_fail_safe_pause(
+                url, payload, strategy_id, correlation_id
+            )
+
     async def _send_fail_safe_pause(
         self,
         url: str,
@@ -1766,7 +1843,7 @@ class OutputRouter:
 
     async def _alert_fail_safe(
         self,
-        pause_task: asyncio.Task[bool] | None,
+        pause_task: asyncio.Task[bool | str] | None,
         strategy_id: str,
         decision: DecisionResult,
         decision_id: str,
@@ -1775,12 +1852,14 @@ class OutputRouter:
         """Tell a person about an emergency pause once its result is known (petrosa-cio#531).
 
         Only an explicit ``True`` counts as accepted. Even then the text does not say that the strategy is off:
-        an accepted request is no proof of that.
+        an accepted request is no proof of that. ``ALREADY_OFF`` is silent only after an accepted pause that the
+        person was told about; anything unknown counts as not confirmed.
         """
-        accepted = False
+        outcome: bool | str = False
         if pause_task is not None:
             try:
-                accepted = await pause_task is True
+                answer = await pause_task
+                outcome = answer if answer == ALREADY_OFF else answer is True
             except Exception as exc:
                 logger.error(
                     "FAILED_TO_APPLY fail-safe strategy pause for %s: %s",
@@ -1788,21 +1867,35 @@ class OutputRouter:
                     str(exc) or type(exc).__name__,
                     extra={"correlation_id": correlation_id},
                 )
-        key, now = (strategy_id, accepted), time.monotonic()
+        if outcome == ALREADY_OFF and strategy_id in self._fail_safe_told_accepted:
+            return
+        key, now = (strategy_id, outcome), time.monotonic()
         last = self._fail_safe_alerts.get(key)
         if last is not None and now - last < FAIL_SAFE_ALERT_REPEAT_SECONDS:
             return
         self._fail_safe_alerts[key] = now
         # A changed result is always told, also when it changes back: the last message read is the newest result.
-        self._fail_safe_alerts.pop((strategy_id, not accepted), None)
-        result = (
-            "CIO sent an emergency pause and the service accepted it. Check now whether the strategy is on. "
-            "This pause has no end time: if the strategy is off, it stays off until a person switches it on or a "
-            "later timed pause replaces this one."
-            if accepted
-            else "CIO wanted an emergency pause, but it was not confirmed. The strategy may still be trading. "
-            "Check now whether the strategy is on."
-        )
+        others: set[bool | str] = {True, False, ALREADY_OFF}
+        for other in others - {outcome}:
+            self._fail_safe_alerts.pop((strategy_id, other), None)
+        if outcome is not True:
+            self._fail_safe_told_accepted.discard(strategy_id)
+        if outcome is True:
+            result = (
+                "CIO sent an emergency pause and the service accepted it. Check now whether the strategy is on. "
+                "This pause has no end time: if the strategy is off, it stays off until a person switches it on "
+                "or a later timed pause replaces this one."
+            )
+        elif outcome == ALREADY_OFF:
+            result = (
+                "CIO wanted an emergency pause, but the strategy is already off ta-bot's list, so nothing was "
+                "sent. Check now whether the strategy is really off."
+            )
+        else:
+            result = (
+                "CIO wanted an emergency pause, but it was not confirmed. The strategy may still be trading. "
+                "Check now whether the strategy is on."
+            )
         sent = await publish_fr66_alert(
             self.nats_client,
             subject=cio_action_subject("fail_safe", strategy_id),
@@ -1819,3 +1912,6 @@ class OutputRouter:
         )
         if not sent:
             self._fail_safe_alerts.pop(key, None)
+        elif outcome is True and key in self._fail_safe_alerts:
+            # Still the newest result: a failure told meanwhile would have removed the key.
+            self._fail_safe_told_accepted.add(strategy_id)

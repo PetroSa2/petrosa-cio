@@ -525,6 +525,7 @@ async def main():
         decision_log=DecisionLog(),
         pause_registry=pause_registry,
         drawdown_lifecycle_store=drawdown_lifecycle_store,
+        data_manager_url=data_manager_url,
     )
     # P2.6 (#597): evaluator-verdict subscriber + arbiter pause gate.
     # Started before arbiter construction so the arbiter wires the

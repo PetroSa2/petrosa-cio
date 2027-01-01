@@ -33,7 +33,8 @@ def mock_ta_bot_application_config_get():
                 "rsi_extreme_reversal",
                 "doji_reversal",
                 "shooting_star_reversal",
-            ]
+            ],
+            "parameters": {"stop_loss_pct": 0.02},
         },
     }
     with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
@@ -842,7 +843,10 @@ async def test_output_router_rest_modify_params_builds_params_dict_from_param_ch
 
             mock_post.assert_called_once()
             _, kwargs = mock_post.call_args
-            assert kwargs["json"]["parameters"] == {"threshold": 2.5}
+            assert kwargs["json"]["parameters"] == {
+                "stop_loss_pct": 0.02,
+                "threshold": 2.5,
+            }
 
 
 @pytest.mark.asyncio
