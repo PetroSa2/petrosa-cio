@@ -108,7 +108,7 @@ async def test_an_accepted_pause_is_told_once(
     assert strategy_id in message
     assert ACCEPTED in message
     assert "Check now whether the strategy is on." in message
-    assert "stays off until a person switches it on or a later timed pause" in message
+    assert "it stays off until a person switches it on." in message
     assert "CIO will not switch it on again" not in message
     assert "Cause: KeyError (CIO log, correlation id correlation-7)" in message
     assert "private detail" not in message

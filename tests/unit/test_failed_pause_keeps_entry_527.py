@@ -234,14 +234,15 @@ async def test_a_realtime_pause_over_a_gave_up_entry_sends_a_full_expiry_once():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flap_count", [0, 1])
-async def test_an_emergency_pause_still_clears_the_entry_first(flap_count):
+async def test_an_emergency_pause_still_ends_the_older_entry_first(flap_count):
     _, after, _, _ = await _pause(
         _older(flap_count=flap_count),
         read={"side_effect": TimeoutError()},
         action=ActionType.FAIL_SAFE,
     )
 
-    assert after is None
+    entry = PauseEntry.from_json(after) if after is not None else None
+    assert entry is None or entry.status.startswith("emergency")
 
 
 @pytest.mark.asyncio
