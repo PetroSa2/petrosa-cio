@@ -1,18 +1,24 @@
 """No credential in a request address reaches a CIO log output (petrosa-cio#534).
 
 A fresh interpreter imports ``cio.main`` (the real logging set-up), attaches the real OTLP log handler with an
-in-memory exporter, and logs each case with its own made-up credential.
+in-memory exporter, and logs each case with its own made-up credential. The same cases also run inside the test
+process, with its logging state put back afterwards.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
+import io
 import json
 import logging
 import os
 import subprocess
 import sys
 import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +26,12 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+CHILD_ENV = {
+    "LLM_PROVIDER": "mock",
+    "VECTOR_PROVIDER": "mock",
+    "OTEL_NO_AUTO_INIT": "1",
+    "OTEL_SDK_DISABLED": "false",
+}
 CASES = (
     "http_client_info_line",
     "send_error_argument",
@@ -52,7 +64,6 @@ def address(case: str) -> str:
 
 
 def _emit_every_case(exported_to: str) -> None:
-    """Runs in the child process."""
     import httpx
     from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk._logs.export import (
@@ -98,7 +109,11 @@ def _emit_every_case(exported_to: str) -> None:
                 "https://llm.example/v1", params={"key": fake("query_parameter")}
             )
 
-    asyncio.run(http_cases())
+    loop = (
+        asyncio.new_event_loop()
+    )  # asyncio.run would drop the event loop of other tests
+    loop.run_until_complete(http_cases())
+    loop.close()
 
     log.info("POST /bot123456%%3A%s/sendMessage", fake("encoded_path"))
     log.info("url %s", httpx.URL(address("url_object")))
@@ -168,26 +183,72 @@ def _emit_every_case(exported_to: str) -> None:
     crash("process_crash")
 
 
-@pytest.fixture(scope="module")
-def outputs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
-    exported = tmp_path_factory.mktemp("otlp") / "records.json"
+def _run_in_child(exported: Path) -> str:
     run = subprocess.run(
         [sys.executable, __file__, str(exported)],
         cwd=ROOT,
-        env={
-            **os.environ,
-            "PYTHONPATH": str(ROOT),
-            "LLM_PROVIDER": "mock",
-            "VECTOR_PROVIDER": "mock",
-            "OTEL_NO_AUTO_INIT": "1",
-            "OTEL_SDK_DISABLED": "false",
-        },
+        env={**os.environ, "PYTHONPATH": str(ROOT), **CHILD_ENV},
         capture_output=True,
         text=True,
         timeout=120,
     )
     assert exported.exists(), run.stderr[-2000:]
-    return {"console": run.stdout + run.stderr, "otlp": exported.read_text()}
+    return run.stdout + run.stderr
+
+
+@contextlib.contextmanager
+def _logging_state_put_back() -> Iterator[None]:
+    import httpx
+    from petrosa_otel import logging_handlers
+
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    factory = logging.getLogRecordFactory()
+    with pytest.MonkeyPatch.context() as patch:
+        for owner, name in (
+            (sys, "excepthook"),
+            (sys, "unraisablehook"),
+            (threading, "excepthook"),
+            (logging.Logger, "makeRecord"),
+            (httpx.AsyncHTTPTransport, "handle_async_request"),
+            (logging_handlers, "_global_logger_provider"),
+            (logging_handlers, "_otlp_logging_handler"),
+        ):
+            patch.setattr(owner, name, getattr(owner, name))
+        for name, value in CHILD_ENV.items():
+            patch.setenv(name, value)
+        try:
+            yield
+        finally:
+            root.handlers[:] = handlers
+            root.setLevel(level)
+            logging.setLogRecordFactory(factory)
+
+
+def _run_here(exported: Path) -> str:
+    console = io.StringIO()
+    with _logging_state_put_back(), contextlib.redirect_stderr(console):
+        import cio.main  # noqa: F401
+        from cio.core.log_redaction import install_log_redaction
+
+        root = logging.getLogger()
+        root.handlers[:] = [logging.StreamHandler(console)]
+        root.setLevel(logging.INFO)
+        install_log_redaction()
+        try:
+            _emit_every_case(str(exported))
+        except RuntimeError as crash:  # the interpreter would hand it to the hook
+            sys.excepthook(type(crash), crash, crash.__traceback__)
+        gc.collect()
+    return console.getvalue()
+
+
+@pytest.fixture(scope="module", params=[_run_in_child, _run_here])
+def outputs(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, str]:
+    exported = tmp_path_factory.mktemp("otlp") / "records.json"
+    return {"console": request.param(exported), "otlp": exported.read_text()}
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -225,13 +286,12 @@ def test_lines_operators_search_for_still_come_out(outputs: dict[str, str]) -> N
 
 
 @pytest.fixture
-def factory() -> Any:
-    from cio.core import log_redaction
+def factory() -> Iterator[Any]:
+    from cio.core.log_redaction import install_log_redaction
 
-    original = logging.getLogRecordFactory()
-    log_redaction.install_log_redaction()
-    yield logging.getLogRecordFactory()
-    logging.setLogRecordFactory(original)
+    with _logging_state_put_back():
+        install_log_redaction()
+        yield logging.getLogRecordFactory()
 
 
 def _record(factory: Any, msg: Any, args: Any, exc_info: Any = None) -> Any:
@@ -272,6 +332,116 @@ def test_masking_error_withholds_the_line_and_never_raises(factory: Any) -> None
         "n", logging.ERROR, "f", 1, "x", (), None, None, extra
     )
     assert made.broken == "***"
+
+
+def _masked_error(factory: Any, error: BaseException) -> str:
+    record = _record(factory, "failed", (), (type(error), error, error.__traceback__))
+    return logging.Formatter("%(message)s").format(record)
+
+
+def test_inner_errors_of_a_group_stay_readable_and_masked(factory: Any) -> None:
+    inner = ExceptionGroup("inner", [ConnectionError(address("group"))])
+    error = ExceptionGroup(
+        f"many at {address('group')}", [ValueError("first real reason"), inner]
+    )
+    error.add_note(address("group"))
+    text = _masked_error(factory, error)
+    assert fake("group") not in text
+    assert "ExceptionGroup: many at https://api.telegram.org/bot***/sendMessage" in text
+    assert "ValueError: first real reason" in text
+    assert "ExceptionGroup: inner (1 sub-exception)" in text
+    assert "ConnectionError: https://api.telegram.org/bot***/sendMessage" in text
+
+
+def test_message_is_kept_when_only_the_exception_cannot_be_masked(factory: Any) -> None:
+    class Unprintable(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError(address("x"))
+
+    error = Unprintable()
+    error.__cause__ = ValueError(address("x"))
+    record = _record(
+        factory, "100%% of %s", (address("x"),), (Unprintable, error, None)
+    )
+    assert record.getMessage() == (
+        "100% of https://api.telegram.org/bot***/sendMessage"
+        " [exception withheld, masking failed: RuntimeError]"
+    )
+    assert record.exc_info is None
+
+
+def test_chain_keeps_from_none_and_ends_on_a_loop(factory: Any) -> None:
+    error, other = ValueError(address("x")), OSError("hidden by from None")
+    error.__context__, other.__context__ = other, error
+    error.__suppress_context__ = True
+    text = _masked_error(factory, error)
+    assert text == ("failed\nValueError: https://api.telegram.org/bot***/sendMessage")
+
+
+def test_cleanup_error_masks_the_object_it_names(
+    factory: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cio.core import log_redaction
+
+    class Named:
+        def __repr__(self) -> str:
+            return f"<client {address('cleanup')}>"
+
+    class Broken:
+        def __repr__(self) -> str:
+            raise RuntimeError(address("cleanup"))
+
+    for named in (Named(), Broken()):
+        log_redaction._print_redacted_unraisable(
+            SimpleNamespace(
+                object=named,
+                err_msg=None,
+                exc_type=ValueError,
+                exc_value=ValueError("reason"),
+                exc_traceback=None,
+            )
+        )
+    assert capsys.readouterr().err == (
+        "Exception ignored in: <client https://api.telegram.org/bot***/sendMessage>\n"
+        "ValueError: reason\n"
+        "Exception ignored in: <unprintable object>\n"
+        "ValueError: reason\n"
+    )
+
+
+def test_thread_that_exits_prints_nothing(
+    factory: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    thread = threading.Thread(target=sys.exit, args=(1,))
+    thread.start()
+    thread.join()
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    ("raw", "masked"),
+    [
+        (
+            "https://api.telegram.org:8443/botmade-up/getMe",
+            "https://api.telegram.org:8443/bot***/getMe",
+        ),
+        ("https://x.example/a#token=made-up", "https://x.example/a#token=***"),
+        (f"{'a' * 40}https://user:made-up@host/x", f"{'a' * 40}https://***@host/x"),
+    ],
+)
+def test_port_fragment_and_glued_scheme(raw: str, masked: str) -> None:
+    from cio.core.log_redaction import redact_url
+
+    assert redact_url(raw) == masked
+
+
+def test_long_text_without_an_address_is_fast() -> None:
+    from cio.core.log_redaction import redact_url
+
+    text = "a." * 25_000 + "@"
+    start = time.perf_counter()
+    assert redact_url(text) == text
+    assert time.perf_counter() - start < 0.5  # 2.3 s before
 
 
 @pytest.mark.parametrize(
