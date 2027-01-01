@@ -1720,8 +1720,8 @@ def test_the_router_removes_with_the_policy_pause_reason_433():
 
     import cio.core.router as router_module
 
-    source = inspect.getsource(router_module.OutputRouter)
-    assert "remove(strategy_id, POLICY_PAUSE_REASON)" in source
+    source = " ".join(inspect.getsource(router_module.OutputRouter).split())
+    assert "remove( strategy_id, POLICY_PAUSE_REASON )" in source
     assert (
         auto_resume_module.POLICY_PAUSE_REASON == "non_llm_pause action=pause_strategy"
     )

@@ -895,15 +895,11 @@ class OutputRouter:
                 )
             if (
                 self.pause_registry is not None
+                and is_llm_unavailable
                 and not is_dry_run
                 and not is_realtime_shadow
             ):
-                if is_llm_unavailable:
-                    await self.pause_registry.touch_unavailable(strategy_id)
-                else:
-                    from cio.core.auto_resume import POLICY_PAUSE_REASON
-
-                    await self.pause_registry.remove(strategy_id, POLICY_PAUSE_REASON)
+                await self.pause_registry.touch_unavailable(strategy_id)
             # a. Resolve the base URL via TargetServiceResolver (petrosa-cio#200:
             # returns None and logs when the strategy can't be routed).
             base_url = self._resolve_base_url_for_dispatch(
@@ -1093,6 +1089,14 @@ class OutputRouter:
                                     pause_reason = "; ".join(
                                         f"{subsystem}: {details.get('reason') or details.get('verdict', 'unhealthy')}"
                                         for subsystem, details in evidence.items()
+                                    )
+                                if not is_llm_unavailable:
+                                    # Only now: a pause that was not applied must leave the
+                                    # entry of an older pause, or nothing ends that one (#527).
+                                    from cio.core.auto_resume import POLICY_PAUSE_REASON
+
+                                    await self.pause_registry.remove(
+                                        strategy_id, POLICY_PAUSE_REASON
                                     )
                                 entry = await self.pause_registry.record_pause(
                                     strategy_id,
