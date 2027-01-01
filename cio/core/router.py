@@ -27,6 +27,7 @@ from cio.core.drawdown import (
     reset_drawdown_lifecycle,
 )
 from cio.core.http_transport import ReadRetryTransport
+from cio.core.internal_headers import internal_headers
 from cio.core.leverage_arbiter import arbitrate_leverage
 from cio.core.metrics import EXECUTE_SIGNAL_PUBLISHED, EXECUTE_SIGNAL_REJECTED
 from cio.core.pause_payload import build_ta_bot_pause_payload
@@ -1732,7 +1733,8 @@ class OutputRouter:
         from CIO's fallback values must not become the only stored setting.
         """
         response = await self.http_client.get(
-            f"{self.data_manager_url}/api/v1/config/strategies/{strategy_id}"
+            f"{self.data_manager_url}/api/v1/config/strategies/{strategy_id}",
+            headers=internal_headers(),
         )
         failed, error = self._response_reports_failure(response)
         if response.status_code >= 400 or failed:
@@ -1747,9 +1749,15 @@ class OutputRouter:
             raise RuntimeError("no stored strategy settings to keep")
         return stored
 
-    async def _application_config(self, application_url: str) -> dict[str, Any]:
-        """The ta-bot application settings; raises when they cannot be read."""
-        response = await self.http_client.get(application_url)
+    async def _application_config(
+        self, application_url: str, headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """The ta-bot application settings; raises when they cannot be read.
+
+        ``headers`` is for data-manager only: the normal pause reads from ta-bot, which must not get the
+        data-manager token (petrosa-cio#547).
+        """
+        response = await self.http_client.get(application_url, headers=headers)
         failed, error = self._response_reports_failure(response)
         if response.status_code >= 400 or failed:
             raise RuntimeError(
@@ -1773,7 +1781,8 @@ class OutputRouter:
         async with self._fail_safe_lock:
             try:
                 config = await self._application_config(
-                    f"{self.data_manager_url}/api/v1/config/application"
+                    f"{self.data_manager_url}/api/v1/config/application",
+                    headers=internal_headers(),
                 )
                 payload = build_ta_bot_pause_payload(config, strategy_id, reason)
                 if not config.get("enabled_strategies"):
