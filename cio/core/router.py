@@ -948,12 +948,12 @@ class OutputRouter:
                         target_service == ServiceType.REALTIME_STRATEGIES
                     )
                     use_application_config = target_service == ServiceType.TA_BOT
-                    pause_request_built = (
-                        is_dry_run
-                        or not await self._emergency_pause_in_force(
+                    in_force: bool | str = False
+                    if not is_dry_run:
+                        in_force = await self._emergency_pause_in_force(
                             strategy_id, target_service.value, base_url, correlation_id
                         )
-                    )
+                    pause_request_built = in_force is False
                     if not pause_request_built:
                         pass
                     elif use_lifecycle_endpoint:
@@ -1180,6 +1180,18 @@ class OutputRouter:
                                     "exc_type": exc_type,
                                 },
                             )
+                if isinstance(in_force, str):
+                    # After the lock: an emergency pause takes it itself.
+                    self._start_emergency_pause(
+                        context,
+                        base_url,
+                        strategy_id,
+                        f"{in_force}; a timed pause was asked for: "
+                        + (decision.justification or "automated pause"),
+                        in_force,
+                        decision_id,
+                        correlation_id,
+                    )
         elif action == ActionType.ESCALATE:
             dispatch_tasks_data.append(
                 (f"cio.escalation.{strategy_id}", decision.model_dump_json().encode())
@@ -1247,7 +1259,6 @@ class OutputRouter:
             dispatch_tasks_data.append(
                 (f"cio.failure.{strategy_id}", decision.model_dump_json().encode())
             )
-            pause_task: asyncio.Task[bool | str] | None = None
             # 2. Trigger Strategy Pause via REST (Double-lock). petrosa-cio#200:
             # skip the REST call (rather than guessing a target) when the
             # strategy can't be routed — the NATS failure signal above still
@@ -1258,57 +1269,18 @@ class OutputRouter:
                 correlation_id=correlation_id,
                 action_name="FAIL_SAFE",
             )
-            if base_url is not None:
-                target_service = TargetServiceResolver.resolve(
-                    self._resolve_routing_strategy_id(context, strategy_id)
-                )
-                use_lifecycle_endpoint = (
-                    target_service == ServiceType.REALTIME_STRATEGIES
-                )
-                reason = FAIL_SAFE_REASON_PREFIX + (
-                    decision.justification or "system failure"
-                )
-                if not is_dry_run:
-                    send: Callable[[], Coroutine[Any, Any, bool | str]]
-                    if use_lifecycle_endpoint:
-                        send = partial(
-                            self._send_fail_safe_pause,
-                            f"{base_url}/api/v1/strategies/{strategy_id}/state",
-                            {
-                                "state": "paused",
-                                "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
-                                "reason": reason,
-                            },
-                            strategy_id,
-                            correlation_id,
-                            "PUT",
-                        )
-                    else:
-                        send = partial(
-                            self._send_ta_bot_fail_safe_pause,
-                            f"{base_url}/api/v1/config/application",
-                            reason,
-                            strategy_id,
-                            correlation_id,
-                        )
-                    fail_safe_task = self._send_and_mark_emergency(
-                        send, target_service.value, strategy_id
-                    )
-                    try:
-                        # We don't await here to not block the NATS publish
-                        pause_task = asyncio.create_task(fail_safe_task)
-                    except Exception as e:
-                        fail_safe_task.close()
-                        logger.error(f"Failed to fire fail-safe REST pause: {e}")
             if not is_dry_run:
-                alert = self._alert_fail_safe(
-                    pause_task, strategy_id, decision, decision_id, correlation_id
+                # We don't await the pause or its alert here to not block the NATS publish
+                self._start_emergency_pause(
+                    context,
+                    base_url,
+                    strategy_id,
+                    decision.justification or "system failure",
+                    decision.failure_cause
+                    or "not an error, the decision step asked for the pause",
+                    decision_id,
+                    correlation_id,
                 )
-                try:
-                    asyncio.create_task(alert)
-                except Exception as e:
-                    alert.close()
-                    logger.error(f"Failed to fire emergency-pause alert: {e}")
 
         # 2b. Audit copy on cio.decision.audit.<action> — feeds the CIO
         # health evaluator (P7.1, #610) and is the Phase-2 substrate for
@@ -1821,82 +1793,155 @@ class OutputRouter:
 
     async def _emergency_pause_in_force(
         self, strategy_id: str, service: str, base_url: str, correlation_id: str
-    ) -> bool:
-        """True when a timed pause would give an emergency pause an end, so it must not be sent (petrosa-cio#538).
+    ) -> bool | str:
+        """Whether a timed pause would give an emergency pause an end, so it must not be sent (petrosa-cio#538).
 
-        Only the service can show that a person switched the strategy on again. Without that proof the
-        emergency pause stays in force.
+        False when nothing speaks for an emergency pause or the service shows that the strategy was switched
+        on again. True when one is in force. A text when that is in doubt, with the reason: the strategy then
+        gets a pause without an end.
         """
-        from cio.core.auto_resume import EMERGENCY_SENDING, EMERGENCY_STATUSES
+        from cio.core.auto_resume import (
+            EMERGENCY,
+            EMERGENCY_SENDING,
+            EMERGENCY_STATUSES,
+        )
 
-        registry, known = self.pause_registry, True
+        registry = self.pause_registry
         marker: PauseEntry | None = None
+        doubt = ""
         if registry is not None:
             try:
                 found = await registry.emergency(strategy_id)
                 if getattr(found, "status", None) in EMERGENCY_STATUSES:
                     marker = found
-            except Exception as exc:
-                known = False
-                logger.warning(
-                    "EMERGENCY_MARKER_UNREADABLE strategy_id=%s exc_type=%s",
-                    strategy_id,
-                    type(exc).__name__,
-                )
+            except Exception:
+                doubt = "CIO could not read its pause list"
+        if marker is not None and marker.status not in (EMERGENCY, EMERGENCY_SENDING):
+            doubt = "an earlier emergency pause was not confirmed"
+        on: bool | None
         if marker is not None and marker.status == EMERGENCY_SENDING:
-            in_force = True
+            on = False
         elif service == ServiceType.REALTIME_STRATEGIES.value:
-            in_force = await self._realtime_emergency_in_force(
-                f"{base_url}/api/v1/strategies/{strategy_id}/state", marker, known
+            on = await self._realtime_is_on(
+                f"{base_url}/api/v1/strategies/{strategy_id}/state", marker
             )
-        elif marker is None and known:
-            in_force = False
+        elif marker is None and not doubt:
+            on = True
         else:
             try:
                 config = await self._stored_application_config()
-                in_force = strategy_id not in config["enabled_strategies"]
+                listed = config["enabled_strategies"]
+                # data-manager can answer a failed read with an empty list.
+                on = strategy_id in listed if listed else None
             except Exception:
-                in_force = True
+                on = None
+        in_force: bool | str = not on
+        if on is None:
+            in_force = (
+                f"{doubt}, and the service does not show whether that pause is in force"
+                if doubt
+                else marker is not None
+            )
         if in_force:
             logger.warning(
                 "PAUSE_HELD_BY_EMERGENCY strategy_id=%s: no timed pause sent, only a person ends the "
-                "emergency pause",
+                "emergency pause%s",
                 strategy_id,
+                f". In doubt: {in_force}" if isinstance(in_force, str) else "",
                 extra={"correlation_id": correlation_id},
             )
         elif marker is not None and registry is not None:
             registry.end_emergency(marker)
         return in_force
 
-    async def _realtime_emergency_in_force(
-        self, url: str, marker: Any, known: bool
-    ) -> bool:
-        """The state realtime-strategies stores is asked every time: it also shows an emergency pause from
-        before CIO kept markers. ``known`` is false when the pause list could not be read."""
-        from cio.core.auto_resume import EMERGENCY, AutoResumeLoop, is_emergency_reason
+    async def _realtime_is_on(
+        self, url: str, marker: "PauseEntry | None"
+    ) -> bool | None:
+        """True when a timed pause may be sent, False when the strategy is paused without an end, None when the
+        answer proves neither.
+
+        The state realtime-strategies stores is asked every time: it also shows an emergency pause that CIO has
+        no marker of, and a pause or a switch-on by a person.
+        """
+        from cio.core.auto_resume import EMERGENCY, AutoResumeLoop
 
         try:
             response = await self.http_client.get(url)
             failed, _ = self._response_reports_failure(response)
             state = response.json()["data"]
             if response.status_code >= 400 or failed or not isinstance(state, dict):
-                raise ValueError("state is not readable")
+                return None
         except Exception:
-            state = {}
+            return None
+        if state.get("state") == "paused" and state.get("expires_at") is None:
+            return False
         confirmed = marker is not None and marker.status == EMERGENCY
-        if state.get("state") == "running":
-            # Without a later change time "running" is the service's answer for a state it cannot read.
-            return confirmed and not AutoResumeLoop._changed_after_pause(
-                state.get("changed_at"), marker.paused_at
+        if state.get("state") != "running" and (
+            state.get("state") != "paused" or confirmed
+        ):
+            return None  # a newer pause with an end is no sign that a person ended a confirmed one
+        # The service answers "running" without a time when it cannot read its store, and up to a minute
+        # old answers from its cache: only a change after the marker counts.
+        since = 0.0 if marker is None else marker.paused_at
+        if AutoResumeLoop._changed_after_pause(state.get("changed_at"), since):
+            return True
+        return None
+
+    def _start_emergency_pause(
+        self,
+        context: TriggerContext,
+        base_url: str | None,
+        strategy_id: str,
+        justification: str,
+        cause: str,
+        decision_id: str,
+        correlation_id: str,
+    ) -> None:
+        """Send a pause without an end and tell a person, both on the side."""
+        pause_task: asyncio.Task[bool | str] | None = None
+        if base_url is not None:
+            target_service = TargetServiceResolver.resolve(
+                self._resolve_routing_strategy_id(context, strategy_id)
             )
-        if state.get("state") == "paused":
-            if is_emergency_reason(state.get("reason")):
-                return True
-            # An unconfirmed emergency pause has no end either, if it arrived.
-            return confirmed or (
-                (marker is not None or not known) and state.get("expires_at") is None
+            reason = FAIL_SAFE_REASON_PREFIX + justification
+            send: Callable[[], Coroutine[Any, Any, bool | str]]
+            if target_service == ServiceType.REALTIME_STRATEGIES:
+                send = partial(
+                    self._send_fail_safe_pause,
+                    f"{base_url}/api/v1/strategies/{strategy_id}/state",
+                    {
+                        "state": "paused",
+                        "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
+                        "reason": reason,
+                    },
+                    strategy_id,
+                    correlation_id,
+                    "PUT",
+                )
+            else:
+                send = partial(
+                    self._send_ta_bot_fail_safe_pause,
+                    f"{base_url}/api/v1/config/application",
+                    reason,
+                    strategy_id,
+                    correlation_id,
+                )
+            fail_safe_task = self._send_and_mark_emergency(
+                send, target_service.value, strategy_id
             )
-        return marker is not None or not known
+            try:
+                pause_task = asyncio.create_task(fail_safe_task)
+            except Exception as e:
+                fail_safe_task.close()
+                logger.error(f"Failed to fire fail-safe REST pause: {e}")
+        alert = self._alert_fail_safe(
+            pause_task, strategy_id, cause, decision_id, correlation_id
+        )
+        try:
+            asyncio.create_task(alert)
+        except Exception as e:
+            alert.close()
+            logger.error(f"Failed to fire emergency-pause alert: {e}")
 
     async def _send_and_mark_emergency(
         self,
@@ -2015,7 +2060,7 @@ class OutputRouter:
         self,
         pause_task: asyncio.Task[bool | str] | None,
         strategy_id: str,
-        decision: DecisionResult,
+        cause: str,
         decision_id: str,
         correlation_id: str,
     ) -> None:
@@ -2074,7 +2119,7 @@ class OutputRouter:
                 decision_id=decision_id,
                 justification=(
                     f"{result} "
-                    f"Cause: {decision.failure_cause or 'not an error, the decision step asked for the pause'} "
+                    f"Cause: {cause} "
                     f"(CIO log, correlation id {correlation_id})."
                 ),
             ),

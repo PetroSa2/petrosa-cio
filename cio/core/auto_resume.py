@@ -50,6 +50,8 @@ EMERGENCY_UNCONFIRMED = "emergency_unconfirmed"
 EMERGENCY_STATUSES = frozenset({EMERGENCY_SENDING, EMERGENCY, EMERGENCY_UNCONFIRMED})
 # How long a ta-bot pod can still answer with the list from before a change (its cache holds 60 s).
 TA_BOT_OLD_LIST_SECONDS = 120
+# Waits before the pause list is read again while it was never read since the start of this process.
+FIRST_READ_WAITS = (1.0, 4.0)
 MAX_FLAPS = 3
 MAX_ATTEMPTS = 3
 RETRY_BASE_SECONDS = 300
@@ -209,6 +211,8 @@ class LLMPauseRegistry:
         self.locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._emergencies: dict[str, PauseEntry] = {}
         self._unsaved: set[str] = set()
+        # The pause list as last read, for a read that fails; None until the first good read.
+        self._last_rows: dict[str, str] | None = None
 
     def begin_emergency(self, strategy_id: str, service: str) -> PauseEntry:
         """From now on no other write replaces the marker of this strategy, and nothing switches it on."""
@@ -224,7 +228,9 @@ class LLMPauseRegistry:
         strategy_id = marker.strategy_id
         if accepted or self._emergencies.get(strategy_id) is marker:
             self._emergencies[strategy_id] = dataclasses.replace(
-                marker, status=EMERGENCY if accepted else EMERGENCY_UNCONFIRMED
+                marker,
+                status=EMERGENCY if accepted else EMERGENCY_UNCONFIRMED,
+                last_unavailable_at=self.clock(),
             )
             self._unsaved.add(strategy_id)
         await self.save_emergencies()
@@ -236,29 +242,35 @@ class LLMPauseRegistry:
             if marker is None or marker.status == EMERGENCY_SENDING:
                 self._unsaved.discard(strategy_id)
                 continue
-            if marker.status == EMERGENCY_UNCONFIRMED:
-                # An earlier accepted pause may still be in force; the failed repeat does not weaken it.
-                try:
-                    stored = await self._stored_emergency(strategy_id)
-                except Exception as exc:
-                    self._log_error("emergency", strategy_id, exc)
-                    continue
-                if stored is not None and stored.status == EMERGENCY:
-                    if self._emergencies.get(strategy_id) is marker:
-                        self._emergencies[strategy_id] = stored
-                        self._unsaved.discard(strategy_id)
-                    continue
             if await self.put(marker) and self._emergencies.get(strategy_id) is marker:
                 self._unsaved.discard(strategy_id)
 
     async def _stored_emergency(self, strategy_id: str) -> PauseEntry | None:
-        raw = await self.store.get(strategy_id)
+        raw = await self._read_row(strategy_id)
         if not isinstance(raw, str):
             return None
         entry = PauseEntry.from_json(raw)
         if entry is None:
             raise ValueError("stored pause entry is not readable")
         return entry if entry.status in EMERGENCY_STATUSES else None
+
+    async def _read_row(self, strategy_id: str) -> Any:
+        """The stored entry; when the read fails, the one from the last good read of the whole list.
+
+        Only this process writes markers, so that one is right, and a failed read is no doubt.
+        shortcut: while two CIO pods run during a rollout, it can miss a marker of the other pod.
+        """
+        for wait in (*FIRST_READ_WAITS, None):
+            try:
+                return await self.store.get(strategy_id)
+            except Exception as exc:
+                self._log_error("emergency", strategy_id, exc)
+                if self._last_rows is not None:
+                    return self._last_rows.get(strategy_id)
+                if wait is None:
+                    raise
+                await asyncio.sleep(wait)
+        return None
 
     async def emergency(self, strategy_id: str) -> PauseEntry | None:
         """The marker of an emergency pause; raises when the store cannot tell."""
@@ -274,12 +286,18 @@ class LLMPauseRegistry:
         if self._emergencies.get(marker.strategy_id) is marker:
             del self._emergencies[marker.strategy_id]
             self._unsaved.discard(marker.strategy_id)
+        if self._last_rows is not None:
+            self._last_rows.pop(marker.strategy_id, None)
 
     def ta_bot_list_may_be_old(self) -> bool:
-        """True shortly after an emergency pause: a list read from ta-bot can still name that strategy."""
+        """True until shortly after the answer to an emergency pause: a list read from ta-bot can still name
+        that strategy."""
         return any(
             marker.service == "ta-bot"
-            and self.clock() - marker.paused_at < TA_BOT_OLD_LIST_SECONDS
+            and (
+                marker.status == EMERGENCY_SENDING
+                or self.clock() - marker.last_unavailable_at < TA_BOT_OLD_LIST_SECONDS
+            )
             for marker in self._emergencies.values()
         )
 
@@ -310,6 +328,7 @@ class LLMPauseRegistry:
             values = await self.store.all()
             if not isinstance(values, dict):
                 return []
+            self._last_rows = dict(values)
             entries = []
             for raw in values.values():
                 entry = PauseEntry.from_json(raw) if isinstance(raw, str) else None
@@ -806,7 +825,7 @@ class AutoResumeLoop:
                     await self._found_emergency(entry, "renewal")
                     return True
             except Exception:
-                # The state is not needed for a renewal; the resume checks it again.
+                # Renewed all the same: an emergency pause without a marker gets an end here (petrosa-cio#538).
                 pass
             try:
                 response = await self.http_client.put(

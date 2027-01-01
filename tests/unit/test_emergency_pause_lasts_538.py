@@ -8,11 +8,12 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
+from cio.core import auto_resume
 from cio.core.auto_resume import (
     AutoResumeLoop,
     LLMHealthTracker,
@@ -45,9 +46,11 @@ class Store:
     def __init__(self) -> None:
         self.rows: dict[str, str] = {}
         self.down = False
+        self.failures = 0
 
     def _check(self) -> None:
-        if self.down:
+        self.failures -= 1
+        if self.down or self.failures >= 0:
             raise httpx.ConnectError("store down")
 
     async def get(self, key: str) -> str | None:
@@ -98,6 +101,9 @@ class World:
         self.lose_answer = False
         self.state_unreadable = False
         self.reads_fail = False
+        self.settings_fail = False
+        self.settings_failures = 0
+        self.shown: dict[str, Any] | None = None
         self.delay: Callable[[httpx.Request], float] = lambda _: 0.0
         self.writes: list[tuple[str, dict[str, Any]]] = []
         self.start_cio()
@@ -167,10 +173,16 @@ class World:
         if request.method == "GET":
             if self.reads_fail:
                 return httpx.Response(503, json={"success": False, "data": None})
+            if request.url.host == "data-manager":
+                self.settings_failures -= 1
+                if self.settings_fail or self.settings_failures >= 0:
+                    return httpx.Response(503, json={"success": False, "data": None})
             if request.url.path.endswith("/audit"):
                 return ok(self.audit[::-1])
             if request.url.path.endswith("/state"):
                 self._expire()
+                if self.shown is not None:
+                    return ok(self.shown)
                 if self.state is None or self.state_unreadable:
                     return ok({"state": "running", "changed_by": "default"})
                 return ok(self.state)
@@ -271,6 +283,15 @@ class World:
             self.cache.keys.clear()
             await self.tick()
 
+    def told(self, strategy_id: str) -> list[str]:
+        """The alerts about emergency pauses since this CIO started."""
+        nats: Any = self.router.nats_client
+        return [
+            json.loads(call.args[1])["message"]
+            for call in nats.publish.await_args_list
+            if call.args[0] == f"alerts.cio.fail_safe.{strategy_id}"
+        ]
+
     def entry(self, strategy_id: str) -> PauseEntry | None:
         raw = self.store.rows.get(strategy_id)
         return PauseEntry.from_json(raw) if raw else None
@@ -285,6 +306,7 @@ async def settle() -> None:
 def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setenv("DRY_RUN", "false")
     monkeypatch.setenv("CIO_REALTIME_PAUSE_MODE", "apply")
+    monkeypatch.setattr(auto_resume, "FIRST_READ_WAITS", (0.0, 0.0), raising=False)
     return World()
 
 
@@ -370,18 +392,32 @@ async def test_a_second_emergency_after_a_person_holds_again(
 
 
 @BOTH
-async def test_a_refused_emergency_pause_does_not_block_a_timed_pause(
+async def test_a_refused_emergency_pause_does_not_block_a_timed_pause_when_it_is_on(
     world: World, strategy_id: str
 ) -> None:
+    """ta-bot's stored list names it; realtime-strategies shows a later switch-on."""
     world.refuse = lambda _: True
     await world.emergency(strategy_id)
     assert world.is_on(strategy_id)
     world.refuse = lambda _: False
+    if strategy_id == REALTIME:
+        world.ahead += 300
+        world.person_switches_on(strategy_id)
 
     await world.timed(strategy_id)
     assert not world.is_on(strategy_id)
     await world.later()
     assert world.is_on(strategy_id)
+
+
+async def test_after_a_refused_emergency_pause_running_without_a_time_is_doubt(
+    world: World,
+) -> None:
+    world.refuse = lambda _: True
+    await world.emergency(REALTIME)
+    world.refuse = lambda _: False
+    await world.timed(REALTIME)
+    await _proved_off_for_good(world, REALTIME)
 
 
 @BOTH
@@ -437,7 +473,11 @@ async def test_without_an_answer_from_the_service_the_emergency_pause_stays(
     sent = len(world.writes)
     world.reads_fail = True
     await world.timed(strategy_id)
-    assert len(world.writes) == sent
+    # A damaged entry is a doubt: realtime-strategies gets the pause without an end again.
+    assert all(
+        body.get("state") == "paused" and "expires_at" not in body
+        for _, body in world.writes[sent:]
+    )
     world.reads_fail = False
     await world.later()
     assert not world.is_on(strategy_id)
@@ -610,6 +650,311 @@ async def test_an_old_copy_of_the_list_does_not_bring_another_strategy_back(
     assert not world.is_on(TA)
 
 
+async def test_a_slow_emergency_pause_keeps_the_old_copy_guard_for_its_full_time(
+    world: World,
+) -> None:
+    """The pods get the new list when the pause is accepted, here 75 seconds after it was decided."""
+    answer = world._answer
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        if b"CRITICAL_FAIL_SAFE" in request.content:
+            world.ahead += 75
+            world.old_copy = list(world.listed)
+        return answer(request)
+
+    with patch.object(world, "_answer", slow):
+        await world.emergency(TA)
+    world.ahead += 50
+    await world.timed(OTHER)
+    assert not world.is_on(OTHER)
+    assert not world.is_on(TA)
+
+
+async def test_an_older_proof_does_not_end_a_newer_emergency_pause(
+    world: World,
+) -> None:
+    """The service shows that a person ended the first one; a second one starts before CIO acts on that."""
+    first = world.registry.begin_emergency(TA, "ta-bot")
+    await world.registry.settle_emergency(first, True)
+    seen = await world.registry.emergency(TA)
+    assert seen is not None
+    second = world.registry.begin_emergency(TA, "ta-bot")
+    world.registry.end_emergency(seen)
+    assert await world.registry.emergency(TA) is second
+
+
+async def _proved_off_for_good(world: World, strategy_id: str) -> None:
+    """A CIO that can read everything again still does not switch it on; the person was told why."""
+    world.store.down = world.state_unreadable = world.settings_fail = False
+    await world.later()
+    await world.timed(strategy_id)
+    await world.later()
+    assert not world.is_on(strategy_id)
+
+
+async def test_a_lost_answer_and_a_default_running_end_in_a_pause_without_an_end(
+    world: World,
+) -> None:
+    world.lose_answer = True
+    await world.emergency(REALTIME)
+    world.lose_answer = False
+    world.state_unreadable = True
+    await world.timed(REALTIME)
+    assert world.state is not None and world.state["expires_at"] is None
+    assert "was not confirmed" in world.told(REALTIME)[-1]
+    assert "until a person switches it on" in world.told(REALTIME)[-1]
+    await _proved_off_for_good(world, REALTIME)
+
+
+@pytest.mark.parametrize("old", ["running", "paused"])
+async def test_an_old_answer_of_the_service_is_no_proof_after_a_lost_answer(
+    world: World, old: str
+) -> None:
+    """The service keeps its last answer up to a minute, also when a write in between got lost."""
+    before = {
+        "state": old,
+        "reason": "older",
+        "changed_by": "someone",
+        "changed_at": datetime.fromtimestamp(world.now() - 60, UTC).isoformat(),
+        "expires_at": world.now() + 600 if old == "paused" else None,
+    }
+    world.state = dict(before)
+    world.lose_answer = True
+    await world.emergency(REALTIME)
+    world.lose_answer = False
+    with patch.object(world, "shown", before):
+        await world.timed(REALTIME)
+    await _proved_off_for_good(world, REALTIME)
+
+
+async def test_no_good_read_since_the_start_and_a_default_running_is_doubt(
+    world: World,
+) -> None:
+    await world.emergency(REALTIME)
+    world.start_cio()
+    world.store.down = world.state_unreadable = True
+    await world.timed(REALTIME)
+    assert "could not read its pause list" in world.told(REALTIME)[-1]
+    await _proved_off_for_good(world, REALTIME)
+
+
+async def test_one_short_failure_after_the_start_is_no_doubt(world: World) -> None:
+    world.store.failures = 1
+    await world.timed(REALTIME)
+    assert not world.is_on(REALTIME)
+    assert world.told(REALTIME) == []
+    await world.later()
+    assert world.is_on(REALTIME)
+
+
+async def test_a_failed_read_after_a_good_one_is_no_doubt(world: World) -> None:
+    """A strategy that was never paused always answers "running" without a time."""
+    await world.tick()
+    world.store.down = True
+    await world.timed(REALTIME)
+    assert not world.is_on(REALTIME)
+    assert world.told(REALTIME) == []
+    world.store.down = False
+    await world.later()
+    assert world.is_on(REALTIME)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_the_remembered_marker_is_the_one_last_set(
+    world: World, accepted: bool, restart: bool
+) -> None:
+    """Accepted: nothing more is sent. Answer lost: in doubt, so it is sent again without an end."""
+    await world.tick()
+    world.lose_answer = not accepted
+    await world.emergency(REALTIME)
+    world.lose_answer = False
+    if restart:
+        world.start_cio()
+        await world.tick()
+    world.store.down = world.state_unreadable = True
+    sent = len(world.writes)
+    await world.timed(REALTIME)
+    assert len(world.writes) == sent + (not accepted)
+    await _proved_off_for_good(world, REALTIME)
+
+
+async def test_a_dropped_marker_is_not_remembered(world: World) -> None:
+    await world.emergency(REALTIME)
+    world.start_cio()
+    await world.tick()
+    world.ahead += 300
+    world.person_switches_on(REALTIME)
+    world.store.down = True
+    world.refuse = lambda _: True
+    await world.timed(REALTIME)
+    world.refuse = lambda _: False
+    world.state_unreadable = True
+    await world.timed(REALTIME)
+    world.state_unreadable = False
+    assert world.state is not None and world.state["expires_at"] is not None
+
+
+@BOTH
+async def test_the_older_memory_of_a_second_pod_does_not_end_an_emergency_pause(
+    world: World, strategy_id: str
+) -> None:
+    """During a rollout: the old pod read the list before, and cannot read it now."""
+    await world.tick()
+    old_pod = world.router, world.cache
+    world.start_cio()
+    new_pod = world.router, world.cache
+    await world.emergency(strategy_id)
+    world.store.down = True
+    world.router, world.cache = old_pod
+    await world.timed(strategy_id)
+    world.store.down = False
+    await world.timed(strategy_id)
+    world.router, world.cache = new_pod
+    await world.later()
+    assert not world.is_on(strategy_id)
+    world.start_cio()
+    await world.later()
+    assert not world.is_on(strategy_id)
+
+
+@pytest.mark.parametrize("reason", ["by hand", "CRITICAL_FAIL_SAFE: by hand"])
+@pytest.mark.parametrize("store_down", [False, True])
+async def test_a_pause_without_an_end_from_someone_else_is_kept(
+    world: World, reason: str, store_down: bool
+) -> None:
+    await world.tick()
+    world.state = {
+        "state": "paused",
+        "reason": reason,
+        "changed_by": "a person",
+        "changed_at": datetime.fromtimestamp(world.now(), UTC).isoformat(),
+        "expires_at": None,
+    }
+    world.store.down = store_down
+    await world.timed(REALTIME)
+    world.store.down = False
+    await world.later()
+    assert not world.is_on(REALTIME)
+
+
+@BOTH
+async def test_a_remembered_marker_does_not_hide_that_a_person_switched_it_on(
+    world: World, strategy_id: str
+) -> None:
+    await world.emergency(strategy_id)
+    world.start_cio()
+    await world.tick()
+    world.ahead += 300
+    world.person_switches_on(strategy_id)
+    world.ahead += 300
+    world.store.down = True
+    await world.timed(strategy_id)
+    assert not world.is_on(strategy_id)
+    assert world.told(strategy_id) == []
+
+
+@pytest.mark.parametrize("why", ["refused", "no good read"])
+async def test_a_doubt_about_a_ta_bot_strategy_is_told_and_then_settled(
+    world: World, why: str
+) -> None:
+    """Without the stored list nothing can be sent, so the person is told and the next decision tries again."""
+    if why == "refused":
+        world.refuse = lambda _: True
+        await world.emergency(TA)
+        world.refuse = lambda _: False
+        world.start_cio()
+    else:
+        world.store.down = True
+    world.settings_fail = True
+    sent = len(world.writes)
+    await world.timed(TA)
+    assert len(world.writes) == sent
+    assert "The strategy may still be trading" in world.told(TA)[-1]
+    assert "the service does not show" in world.told(TA)[-1]
+    world.store.down = world.settings_fail = False
+    await world.timed(TA)
+    assert not world.is_on(TA)
+
+
+async def test_a_doubt_about_a_ta_bot_strategy_switches_it_off_for_good(
+    world: World,
+) -> None:
+    """The stored list cannot be read at first, and can be when the pause without an end goes out."""
+    world.refuse = lambda _: True
+    await world.emergency(TA)
+    world.refuse = lambda _: False
+    world.settings_failures = 1
+    await world.timed(TA)
+    assert not world.is_on(TA)
+    await _proved_off_for_good(world, TA)
+
+
+async def test_an_empty_stored_list_does_not_show_that_a_ta_bot_strategy_is_off(
+    world: World,
+) -> None:
+    """data-manager can answer a failed read that way."""
+    world.refuse = lambda _: True
+    await world.emergency(TA)
+    world.start_cio()
+    world.listed = []
+    await world.timed(TA)
+    assert "the service does not show" in world.told(TA)[-1]
+
+
+async def test_a_pause_with_an_end_is_no_proof_against_a_confirmed_marker(
+    world: World,
+) -> None:
+    """A timed pause of another CIO pod crossed the emergency pause."""
+    await world.emergency(REALTIME)
+    assert world.state is not None
+    world.ahead += 1
+    world.state |= {"expires_at": world.now() + 600, "changed_at": world._stamp()}
+    sent = len(world.writes)
+    await world.timed(REALTIME)
+    assert len(world.writes) == sent
+
+
+async def test_the_old_copy_guard_holds_while_an_emergency_pause_is_being_sent(
+    world: World,
+) -> None:
+    world.registry.begin_emergency(TA, "ta-bot")
+    world.ahead += 500
+    assert world.registry.ta_bot_list_may_be_old()
+
+
+async def test_a_ta_bot_marker_holds_while_only_the_stored_settings_fail(
+    world: World,
+) -> None:
+    await world.emergency(TA)
+    world.start_cio()
+    world.ahead += 300
+    world.settings_fail = True
+    sent = len(world.writes)
+    await world.timed(TA)
+    assert len(world.writes) == sent
+
+
+@BOTH
+async def test_a_newer_pause_completed_while_the_loop_waited_keeps_its_time(
+    world: World, strategy_id: str
+) -> None:
+    """The loop read its list, then a newer pause was sent and recorded, then the loop takes the lock."""
+    await world.timed(strategy_id)
+    world.ahead += 1900
+    read = world.registry.all
+
+    async def read_then_pause() -> list[PauseEntry]:
+        entries = await read()
+        await world.timed(strategy_id)
+        world.cache.keys.clear()
+        return entries
+
+    with patch.object(world.registry, "all", read_then_pause):
+        await world.tick()
+    assert not world.is_on(strategy_id)
+
+
 async def test_the_marker_survives_a_late_write_of_the_older_entry(
     world: World,
 ) -> None:
@@ -728,11 +1073,6 @@ async def test_a_hanging_pause_does_not_hold_back_another_strategy(
 
 async def test_the_alert_says_that_only_a_person_ends_the_pause(world: World) -> None:
     await world.emergency(TA)
-    nats: Any = world.router.nats_client
-    [message] = [
-        json.loads(call.args[1])["message"]
-        for call in nats.publish.await_args_list
-        if call.args[0].startswith("alerts.")
-    ]
+    [message] = world.told(TA)
     assert "it stays off until a person switches it on." in message
     assert "timed pause" not in message
