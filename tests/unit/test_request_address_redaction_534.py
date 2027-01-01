@@ -202,7 +202,8 @@ def _logging_state_put_back() -> Iterator[None]:
     from petrosa_otel import logging_handlers
 
     root = logging.getLogger()
-    handlers, level = root.handlers[:], root.level
+    handlers = root.handlers[:]
+    levels = [(log, log.level) for log in (root, logging.getLogger("httpx"))]
     factory = logging.getLogRecordFactory()
     with pytest.MonkeyPatch.context() as patch:
         for owner, name in (
@@ -221,7 +222,8 @@ def _logging_state_put_back() -> Iterator[None]:
             yield
         finally:
             root.handlers[:] = handlers
-            root.setLevel(level)
+            for log, level in levels:
+                log.setLevel(level)
             logging.setLogRecordFactory(factory)
 
 
@@ -234,6 +236,8 @@ def _run_here(exported: Path) -> str:
         root = logging.getLogger()
         root.handlers[:] = [logging.StreamHandler(console)]
         root.setLevel(logging.INFO)
+        # The LLM library sets WARNING when an earlier test imports it; the child starts without that.
+        logging.getLogger("httpx").setLevel(logging.NOTSET)
         install_log_redaction()
         try:
             _emit_every_case(str(exported))
