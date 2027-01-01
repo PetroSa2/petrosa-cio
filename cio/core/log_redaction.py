@@ -21,8 +21,8 @@ from typing import Any
 
 REDACTED = "***"
 _ADDRESS_CREDENTIALS = (
-    # scheme://userinfo@ : userinfo is anything up to the first "@" that contains no "/", whitespace or quote.
-    ("@", re.compile(r"(\b[A-Za-z][A-Za-z0-9+.\-]*://)[^/@\s\"'<>]*(?=@)")),
+    # scheme://userinfo@ : up to the last "@" before any "/", whitespace or quote; a password may hold an "@".
+    ("@", re.compile(r"(\b[A-Za-z][A-Za-z0-9+.\-]*://)[^/\s\"'<>]*(?=@)")),
     # Chat-service path: /bot<id>:<secret>/method, with or without the host in front.
     (
         "/bot",
@@ -35,7 +35,7 @@ _ADDRESS_CREDENTIALS = (
     (
         "=",
         re.compile(
-            r"([?&#](?:[\w.\-]{0,64}(?:key|token|secret|password|passwd|signature|credential)|sig|auth|authorization)=)"
+            r"([?&#](?:[\w.\-]{0,64}(?:key|token|secret|password|passwd|signature|credential)|sig|auth|authorization|pass|pwd)=)"
             r"[^&\s\"'<>#\\]+",
             re.IGNORECASE,
         ),
@@ -146,11 +146,22 @@ def _print_redacted_thread_crash(args: threading.ExceptHookArgs) -> None:
         _print_redacted_crash(args.exc_type, args.exc_value, args.exc_traceback)
 
 
+def _print_redacted_unraisable(args: Any) -> None:
+    """An error Python cannot raise, e.g. in ``__del__``: it prints these itself."""
+    try:
+        source = redact_url(repr(args.object))
+    except Exception:
+        source = "<unprintable object>"
+    sys.stderr.write(f"{args.err_msg or 'Exception ignored in'}: {source}\n")
+    _print_redacted_crash(args.exc_type, args.exc_value, args.exc_traceback)
+
+
 def install_log_redaction() -> None:
     """Mask every new log record and the output of unhandled exceptions (once per process)."""
     logging.Logger.makeRecord = _make_redacted_record  # type: ignore[method-assign]
     sys.excepthook = _print_redacted_crash
     threading.excepthook = _print_redacted_thread_crash
+    sys.unraisablehook = _print_redacted_unraisable
 
     current: Callable[..., logging.LogRecord] = logging.getLogRecordFactory()
     if getattr(current, "_cio_redacts_credentials", False):

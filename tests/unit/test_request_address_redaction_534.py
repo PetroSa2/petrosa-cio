@@ -38,6 +38,8 @@ CASES = (
     "stack_text",
     "thread_crash",
     "process_crash",
+    "cleanup_error",
+    "password_with_at",
 )
 
 
@@ -101,6 +103,7 @@ def _emit_every_case(exported_to: str) -> None:
     log.info("POST /bot123456%%3A%s/sendMessage", fake("encoded_path"))
     log.info("url %s", httpx.URL(address("url_object")))
     log.info("url %s", f"https://user:{fake('userinfo')}@host.example/x")
+    log.info("url %s", f"redis://:start@{fake('password_with_at')}@redis:6379/0")
     log.info("failed: %r", ValueError(address("percent_r_argument")))
     try:
         raise httpx.ConnectError(address("traceback"))
@@ -138,6 +141,12 @@ def _emit_every_case(exported_to: str) -> None:
 
     def crash(case: str) -> None:
         raise RuntimeError(address(case))
+
+    class Cleanup:
+        def __del__(self) -> None:
+            crash("cleanup_error")
+
+    Cleanup()
 
     thread = threading.Thread(target=crash, args=("thread_crash",))
     thread.start()
@@ -243,9 +252,61 @@ def test_masking_error_withholds_the_line_and_never_raises(factory: Any) -> None
 
         __repr__ = __str__
 
-    record = _record(factory, "%s", (Broken(),))
+    error = ValueError(address("x"))
+    record = factory(
+        "n",
+        logging.INFO,
+        "f",
+        1,
+        "%s",
+        (Broken(),),
+        (ValueError, error, None),
+        sinfo=address("x"),
+    )
     assert record.getMessage() == "log record withheld, masking failed: RuntimeError"
-    logging.getLogger("cio.test").info("x", extra={"broken": Broken()})
+    assert record.exc_info is None and record.stack_info is None
+
+    logger = logging.getLogger("cio.test.broken")
+    extra = {"broken": Broken()}
+    made: Any = logger.makeRecord(
+        "n", logging.ERROR, "f", 1, "x", (), None, None, extra
+    )
+    assert made.broken == "***"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "access_token=made-up",
+        "API_KEY=made-up",
+        "X-Amz-Signature=made-up",
+        "sig=made-up",
+        "auth=made-up",
+        "authorization=made-up",
+        "client_secret=made-up",
+        "password=made-up",
+        "passwd=made-up",
+        "pass=made-up",
+        "pwd=made-up",
+        "X-Amz-Credential=made-up",
+    ],
+)
+def test_credential_named_query_parameters(query: str) -> None:
+    from cio.core.log_redaction import redact_url
+
+    name = query.split("=")[0]
+    masked = redact_url(f"GET https://x.example/a?limit=5&{query}&symbol=BTCUSDT")
+    assert masked == f"GET https://x.example/a?limit=5&{name}=***&symbol=BTCUSDT"
+
+
+def test_chat_service_file_address() -> None:
+    from cio.core.log_redaction import redact_url
+
+    address_of_file = "https://API.telegram.org/file/botmade-up/photos/1.jpg"
+    assert (
+        redact_url(address_of_file)
+        == "https://API.telegram.org/file/bot***/photos/1.jpg"
+    )
 
 
 if __name__ == "__main__":
