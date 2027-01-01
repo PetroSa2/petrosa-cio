@@ -9,6 +9,8 @@ from typing import Any
 import httpx
 from opentelemetry import trace
 
+from cio.core.log_redaction import redact_url
+
 logger = logging.getLogger(__name__)
 
 
@@ -63,12 +65,15 @@ class OtelChannel(AlertChannel):
         self.tracer = trace.get_tracer("cio.alerting")
 
     async def send(self, message: str, context: dict[str, Any]) -> bool:
+        message = redact_url(message)
         with self.tracer.start_as_current_span("CRITICAL_ALERT") as span:
             span.set_attribute("alert.message", message)
-            span.set_attribute("alert.type", context.get("alert_type", "RED"))
+            span.set_attribute(
+                "alert.type", redact_url(str(context.get("alert_type", "RED")))
+            )
             span.set_status(trace.Status(trace.StatusCode.ERROR, message))
             for key, value in context.items():
-                span.set_attribute(f"alert.context.{key}", str(value))
+                span.set_attribute(f"alert.context.{key}", redact_url(str(value)))
         return True
 
 

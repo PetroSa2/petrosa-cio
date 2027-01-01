@@ -29,6 +29,7 @@ from cio.core.drawdown import (
 from cio.core.http_transport import ReadRetryTransport
 from cio.core.internal_headers import internal_headers
 from cio.core.leverage_arbiter import arbitrate_leverage
+from cio.core.log_redaction import redact_url
 from cio.core.metrics import EXECUTE_SIGNAL_PUBLISHED, EXECUTE_SIGNAL_REJECTED
 from cio.core.pause_payload import build_ta_bot_pause_payload
 from cio.core.service_resolver import ServiceType, TargetServiceResolver
@@ -621,10 +622,10 @@ class OutputRouter:
             set_decision_context(
                 _span,
                 decision_id=decision_id,
-                strategy_id=strategy_id,
+                strategy_id=redact_url(strategy_id),
                 action=action.value,
-                symbol=context.trigger_payload.get("symbol", ""),
-                correlation_id=correlation_id,
+                symbol=redact_url(str(context.trigger_payload.get("symbol", ""))),
+                correlation_id=redact_url(correlation_id),
             )
         except ImportError:
             pass
