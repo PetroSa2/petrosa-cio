@@ -1,48 +1,157 @@
-"""Credentials never reach a log line (petrosa-cio#397).
+"""Credentials never reach a log line (petrosa-cio#397, petrosa-cio#534).
 
-A connection URL such as ``redis://:<password>@host:6379/0`` carries its credentials in the userinfo part.
-:func:`redact_url` replaces that part with ``***``. :func:`install_log_redaction` wraps the process's
-log-record factory so every record, from CIO or from a library, has the userinfo of any URL in its message
-and string arguments redacted before any handler (stream, OTLP) sees it. It chains onto the factory already
-installed (e.g. OpenTelemetry's logging instrumentation) and is idempotent.
+An address can carry a credential in its userinfo part (``redis://:<password>@host``), in its path (the
+chat-service API) or in its query string (``?key=<value>``). :func:`redact_url` replaces that part with ``***``.
+
+:func:`install_log_redaction` applies it to every record, from CIO or from a library, before any handler
+(stream, OTLP) sees it: message, arguments of any type, exception, traceback and ``extra`` fields. It chains
+onto the log-record factory already installed (e.g. OpenTelemetry's logging instrumentation) and is idempotent.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+import sys
+import threading
+import traceback
+from collections.abc import Callable, Mapping
+from types import TracebackType
 from typing import Any
 
-# scheme://userinfo@ : userinfo is anything up to the first "@" that contains no "/", whitespace or quote.
-_URL_USERINFO = re.compile(r"(?P<scheme>\b[A-Za-z][A-Za-z0-9+.\-]*://)[^/@\s\"'<>]*@")
 REDACTED = "***"
+_ADDRESS_CREDENTIALS = (
+    # scheme://userinfo@ : userinfo is anything up to the first "@" that contains no "/", whitespace or quote.
+    ("@", re.compile(r"(\b[A-Za-z][A-Za-z0-9+.\-]*://)[^/@\s\"'<>]*(?=@)")),
+    # Chat-service path: /bot<id>:<secret>/method, with or without the host in front.
+    (
+        "/bot",
+        re.compile(
+            r"(api\.telegram\.org(?::\d+)?(?:/file)?/bot|/bot(?=\d+(?::|%3A)))[^/\s\"'<>?#\\]+",
+            re.IGNORECASE,
+        ),
+    ),
+    # Query parameter whose name ends like a credential's: key, api_key, access_token, X-Amz-Signature...
+    (
+        "=",
+        re.compile(
+            r"([?&#](?:[\w.\-]{0,64}(?:key|token|secret|password|passwd|signature|credential)|sig|auth|authorization)=)"
+            r"[^&\s\"'<>#\\]+",
+            re.IGNORECASE,
+        ),
+    ),
+)
 
 
 def redact_url(text: Any) -> Any:
-    """``text`` with the userinfo of every URL in it replaced by ``***``; non-strings pass through."""
-    if not isinstance(text, str) or "@" not in text:
+    """``text`` with the credentials of every address in it replaced by ``***``; non-strings pass through."""
+    if not isinstance(text, str):
         return text
-    return _URL_USERINFO.sub(lambda m: f"{m.group('scheme')}{REDACTED}@", text)
+    for marker, pattern in _ADDRESS_CREDENTIALS:
+        if marker in text:
+            text = pattern.sub(rf"\g<1>{REDACTED}", text)
+    return text
 
 
-def _redact_args(args: Any) -> Any:
-    if isinstance(args, tuple):
-        return tuple(redact_url(a) for a in args)
-    if isinstance(args, dict):
-        return {k: redact_url(v) for k, v in args.items()}
-    return redact_url(args)
+def _redact_value(value: Any) -> Any:
+    """``value`` itself, or its masked text when its text holds a credential (URL objects, exceptions, dicts)."""
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    text = str(value)
+    clean = redact_url(text)
+    return value if clean == text else clean
+
+
+def _redact_exception(exc: BaseException, seen: set[int]) -> BaseException:
+    """A stand-in with the same type name, traceback and chain as ``exc``, and masked text."""
+    seen.add(id(exc))
+    kind = type(exc)
+    names = {"__module__": kind.__module__, "__qualname__": kind.__qualname__}
+    stand_in: BaseException = type(kind.__name__, (Exception,), names)(
+        redact_url(str(exc))
+    )
+    stand_in.__traceback__ = exc.__traceback__
+    for link in ("__cause__", "__context__"):
+        linked = getattr(exc, link)
+        if linked is not None and id(linked) not in seen:
+            setattr(stand_in, link, _redact_exception(linked, seen))
+    stand_in.__suppress_context__ = exc.__suppress_context__
+    for note in getattr(exc, "__notes__", ()):
+        stand_in.add_note(redact_url(str(note)))
+    return stand_in
 
 
 def _redact_record(record: logging.LogRecord) -> logging.LogRecord:
-    record.msg = redact_url(record.msg)
-    if record.args:
-        record.args = _redact_args(record.args)
+    try:
+        try:
+            message = record.getMessage()
+        except Exception:  # bad format string: logging would print the raw arguments
+            message = f"{record.msg} {record.args!r}"
+        clean = redact_url(message)
+        if clean != message:
+            record.msg, record.args = clean, ()
+        record.stack_info = redact_url(record.stack_info)
+        if record.exc_info and record.exc_info[1] is not None:
+            kind, exc, tb = record.exc_info
+            trace = "".join(traceback.format_exception(kind, exc, tb))
+            if redact_url(trace) != trace:
+                masked = _redact_exception(exc, set())
+                record.exc_info = (type(masked), masked, tb)
+    except (
+        Exception
+    ) as error:  # logging must never break the caller, nor fall back to the raw text
+        record.msg = f"log record withheld, masking failed: {type(error).__name__}"
+        record.args, record.exc_info, record.stack_info = (), None, None
     return record
 
 
+_make_record = logging.Logger.makeRecord
+
+
+def _make_redacted_record(
+    self: logging.Logger,
+    name: str,
+    level: int,
+    fn: str,
+    lno: int,
+    msg: object,
+    args: Any,
+    exc_info: Any,
+    func: str | None = None,
+    extra: Mapping[str, object] | None = None,
+    sinfo: str | None = None,
+) -> logging.LogRecord:
+    """``extra`` is added after the factory ran, and the OTLP handler exports it: mask it here."""
+    if extra:
+        fields: dict[str, object] = {}
+        for key, value in extra.items():
+            try:
+                fields[key] = _redact_value(value)
+            except Exception:
+                fields[key] = REDACTED
+        extra = fields
+    return _make_record(
+        self, name, level, fn, lno, msg, args, exc_info, func, extra, sinfo
+    )
+
+
+def _print_redacted_crash(
+    kind: type[BaseException], exc: BaseException | None, tb: TracebackType | None
+) -> None:
+    sys.stderr.write(redact_url("".join(traceback.format_exception(kind, exc, tb))))
+
+
+def _print_redacted_thread_crash(args: threading.ExceptHookArgs) -> None:
+    if args.exc_type is not SystemExit:
+        _print_redacted_crash(args.exc_type, args.exc_value, args.exc_traceback)
+
+
 def install_log_redaction() -> None:
-    """Wrap the current log-record factory so every new record is redacted (once per process)."""
+    """Mask every new log record and the output of unhandled exceptions (once per process)."""
+    logging.Logger.makeRecord = _make_redacted_record  # type: ignore[method-assign]
+    sys.excepthook = _print_redacted_crash
+    threading.excepthook = _print_redacted_thread_crash
+
     current: Callable[..., logging.LogRecord] = logging.getLogRecordFactory()
     if getattr(current, "_cio_redacts_credentials", False):
         return
