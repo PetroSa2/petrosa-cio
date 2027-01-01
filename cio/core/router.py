@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -35,6 +36,8 @@ from cio.models.enums import RejectionSource
 from cio.output.translator import TradeEngineTranslator
 
 VALIDATION_ERROR_FREEZE_TTL_SECONDS = 300
+# The same emergency pause with the same result is told once in this time; every other strategy gets its own.
+FAIL_SAFE_ALERT_REPEAT_SECONDS = 1800
 DRAWDOWN_LIFECYCLE_SAVE_ATTEMPTS = 3
 DRAWDOWN_LIFECYCLE_SAVE_BACKOFF_SECONDS = 0.1
 
@@ -255,6 +258,8 @@ class OutputRouter:
             "REALTIME_STRATEGIES_URL", ""
         )
         self.realtime_pause_mode = self._realtime_mode("CIO_REALTIME_PAUSE_MODE")
+        # When each emergency-pause alert was last sent, per strategy and result (petrosa-cio#531).
+        self._fail_safe_alerts: dict[tuple[str, bool], float] = {}
         # CIO_REALTIME_PARAMS_MODE: the same shadow/apply switch for MODIFY_PARAMS aimed at realtime strategies
         # (default shadow: log what would change, no HTTP call, no freeze key).
         self.realtime_params_mode = self._realtime_mode("CIO_REALTIME_PARAMS_MODE")
@@ -1216,6 +1221,7 @@ class OutputRouter:
             dispatch_tasks_data.append(
                 (f"cio.failure.{strategy_id}", decision.model_dump_json().encode())
             )
+            pause_task: asyncio.Task[bool] | None = None
             # 2. Trigger Strategy Pause via REST (Double-lock). petrosa-cio#200:
             # skip the REST call (rather than guessing a target) when the
             # strategy can't be routed — the NATS failure signal above still
@@ -1258,10 +1264,19 @@ class OutputRouter:
                     )
                     try:
                         # We don't await here to not block the NATS publish
-                        asyncio.create_task(fail_safe_task)
+                        pause_task = asyncio.create_task(fail_safe_task)
                     except Exception as e:
                         fail_safe_task.close()
                         logger.error(f"Failed to fire fail-safe REST pause: {e}")
+            if not is_dry_run:
+                alert = self._alert_fail_safe(
+                    pause_task, strategy_id, decision, decision_id, correlation_id
+                )
+                try:
+                    asyncio.create_task(alert)
+                except Exception as e:
+                    alert.close()
+                    logger.error(f"Failed to fire emergency-pause alert: {e}")
 
         # 2b. Audit copy on cio.decision.audit.<action> — feeds the CIO
         # health evaluator (P7.1, #610) and is the Phase-2 substrate for
@@ -1712,8 +1727,8 @@ class OutputRouter:
         strategy_id: str,
         correlation_id: str,
         method: str = "POST",
-    ) -> None:
-        """Send the fail-safe pause without blocking the NATS dispatch."""
+    ) -> bool:
+        """Send the fail-safe pause without blocking the NATS dispatch; true when the service accepted it."""
         response = (
             await self.http_client.put(url, json=payload)
             if method == "PUT"
@@ -1746,3 +1761,57 @@ class OutputRouter:
                 await self._apply_validation_error_freeze(
                     strategy_id, correlation_id, body_error
                 )
+            return False
+        return True
+
+    async def _alert_fail_safe(
+        self,
+        pause_task: asyncio.Task[bool] | None,
+        strategy_id: str,
+        decision: DecisionResult,
+        decision_id: str,
+        correlation_id: str,
+    ) -> None:
+        """Tell a person about an emergency pause once its result is known (petrosa-cio#531).
+
+        Only an explicit ``True`` counts as accepted. Even then the text does not say that the strategy is off:
+        an accepted request is no proof of that.
+        """
+        accepted = False
+        if pause_task is not None:
+            try:
+                accepted = await pause_task is True
+            except Exception as exc:
+                logger.error(
+                    "FAILED_TO_APPLY fail-safe strategy pause for %s: %s",
+                    strategy_id,
+                    str(exc) or type(exc).__name__,
+                    extra={"correlation_id": correlation_id},
+                )
+        key, now = (strategy_id, accepted), time.monotonic()
+        last = self._fail_safe_alerts.get(key)
+        if last is not None and now - last < FAIL_SAFE_ALERT_REPEAT_SECONDS:
+            return
+        self._fail_safe_alerts[key] = now
+        result = (
+            "CIO sent an emergency pause and the service accepted it."
+            if accepted
+            else "CIO wanted an emergency pause, but it was not confirmed. The strategy may still be trading."
+        )
+        sent = await publish_fr66_alert(
+            self.nats_client,
+            subject=cio_action_subject("fail_safe", strategy_id),
+            payload=build_cio_action_alert(
+                action="fail_safe",
+                strategy_id=strategy_id,
+                decision_id=decision_id,
+                justification=(
+                    f"{result} Check now whether the strategy is on. CIO will not switch it on again: if it is "
+                    "off, it stays off until a person switches it on. "
+                    f"Cause: {decision.failure_cause or decision.justification or 'unknown'} "
+                    f"(CIO log, correlation id {correlation_id})."
+                ),
+            ),
+        )
+        if not sent:
+            self._fail_safe_alerts.pop(key, None)

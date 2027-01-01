@@ -8,7 +8,8 @@ Three emit paths land in this module:
 - ``alerts.cio.<action>.<strategy_id>`` — fired by
   :class:`cio.core.router.OutputRouter` after dispatching any of the
   governance ActionTypes ``VETO`` / ``DEMOTE`` / ``RETIRE`` /
-  ``EXIT_NOW``.
+  ``EXIT_NOW``. ``FAIL_SAFE`` has its own path in the router, because its
+  alert waits for the result of the pause (petrosa-cio#531).
 - ``alerts.drawdown.breach.<strategy_id>`` — fired wherever realized
   drawdown is compared against the strategy's envelope (FR30 / FR62)
   and the p99 ceiling is exceeded. Dedup is keyed on

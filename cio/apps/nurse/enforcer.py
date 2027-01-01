@@ -155,4 +155,6 @@ class NurseEnforcer:
                 span.record_exception(e)
                 span.end()
 
-            return CRITICAL_FAILURE_RESULT
+            return CRITICAL_FAILURE_RESULT.model_copy(
+                update={"failure_cause": type(e).__name__}
+            )
