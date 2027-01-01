@@ -264,8 +264,7 @@ class LLMPauseRegistry:
                     # petrosa-cio#433: a policy pause must not erase flap history. A resumed
                     # entry holds no pause, only the resumed_at/flap_count the next record_pause
                     # escalates from (tick() removes it as "stable" after REPAUSE_WINDOW_SECONDS).
-                    # A flapped pause is left as is here: the PUT may still fail. record_pause
-                    # (restart=True) restarts it once the policy pause was applied.
+                    # A flapped pause is left as is here: record_pause (restart=True) restarts it.
                     logger.info(
                         f"AUTO_RESUME_FLAP_HISTORY_KEPT strategy_id={strategy_id} "
                         f"reason={reason} status={entry.status} flap_count={entry.flap_count}"
