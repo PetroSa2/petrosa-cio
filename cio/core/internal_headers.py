@@ -20,7 +20,8 @@ def internal_headers(*, namespace: str | None = None) -> dict[str, str]:
     global _warned_missing_token, _warned_missing_dm_token
     token = os.getenv(_TOKEN_ENV, "")
     dm_service_name = os.getenv(_DM_SERVICE_NAME_ENV, _DEFAULT_DM_SERVICE_NAME)
-    dm_service_token = os.getenv(_DM_SERVICE_TOKEN_ENV, "")
+    # A line break at the end makes httpx refuse the header with an error that quotes the token.
+    dm_service_token = os.getenv(_DM_SERVICE_TOKEN_ENV, "").strip()
     headers = {
         "X-Petrosa-Issuer": "CIO",
         "X-Petrosa-Service": dm_service_name,

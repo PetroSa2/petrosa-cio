@@ -33,7 +33,8 @@ def mock_ta_bot_application_config_get():
                 "rsi_extreme_reversal",
                 "doji_reversal",
                 "shooting_star_reversal",
-            ]
+            ],
+            "parameters": {"stop_loss_pct": 0.02},
         },
     }
     with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
@@ -842,7 +843,10 @@ async def test_output_router_rest_modify_params_builds_params_dict_from_param_ch
 
             mock_post.assert_called_once()
             _, kwargs = mock_post.call_args
-            assert kwargs["json"]["parameters"] == {"threshold": 2.5}
+            assert kwargs["json"]["parameters"] == {
+                "stop_loss_pct": 0.02,
+                "threshold": 2.5,
+            }
 
 
 @pytest.mark.asyncio
@@ -1418,7 +1422,12 @@ def test_the_realtime_pause_mode_is_read_from_the_environment(raw, expected, cap
 async def test_apply_mode_keeps_todays_realtime_pause_put_and_registry():
     registry = AsyncMock()
     router = _pause_router("apply", pause_registry=registry)
-    with patch.object(router.http_client, "put", new_callable=AsyncMock) as put:
+    with patch.object(
+        router.http_client,
+        "put",
+        new_callable=AsyncMock,
+        return_value=_ok_put_response(),
+    ) as put:
         await router.route(_pause_context("iceberg_detector"), _pause_decision())
     put.assert_awaited_once()
     assert put.await_args.args[0] == (
@@ -1510,7 +1519,12 @@ async def test_ta_bot_pauses_are_unaffected_by_the_realtime_shadow_default(caplo
         patch.object(
             router.http_client, "get", new_callable=AsyncMock, return_value=config_get
         ),
-        patch.object(router.http_client, "post", new_callable=AsyncMock) as post,
+        patch.object(
+            router.http_client,
+            "post",
+            new_callable=AsyncMock,
+            return_value=_ok_put_response(),
+        ) as post,
     ):
         await router.route(_pause_context("shooting_star_reversal"), _pause_decision())
     assert "SHADOW_PAUSE" not in caplog.text
