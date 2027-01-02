@@ -46,6 +46,9 @@ FAIL_SAFE_ALERT_REPEAT_SECONDS = 1800
 FAIL_SAFE_REASON_PREFIX = "CRITICAL_FAIL_SAFE: "
 # Third result of an emergency pause, next to accepted (True) and not confirmed (False).
 ALREADY_OFF = "already off the list"
+# ta-bot's answer when data-manager did not confirm a save, e.g. because another write came first.
+NOT_SAVED = "CONFIG_UNAVAILABLE"
+NOT_SAVED_REPEAT_SECONDS = 1.0
 DRAWDOWN_LIFECYCLE_SAVE_ATTEMPTS = 3
 DRAWDOWN_LIFECYCLE_SAVE_BACKOFF_SECONDS = 0.1
 
@@ -1985,33 +1988,58 @@ class OutputRouter:
         True when ta-bot accepted it, ``ALREADY_OFF`` when the stored list was read and does not name the
         strategy, false in every other case.
 
+        A save that was not confirmed is repeated once, from a new read: the same request again would undo what
+        another write changed meanwhile (petrosa-cio#553).
+        """
+        async with self._pause_lock(ServiceType.TA_BOT.value, strategy_id):
+            outcome = await self._take_off_ta_bot_list(
+                url, reason, strategy_id, correlation_id
+            )
+            if outcome != NOT_SAVED:
+                return outcome
+            await asyncio.sleep(NOT_SAVED_REPEAT_SECONDS)
+            logger.warning(
+                "FAIL_SAFE_REPEAT %s, the first save was not confirmed",
+                strategy_id,
+                extra={"correlation_id": correlation_id},
+            )
+            outcome = await self._take_off_ta_bot_list(
+                url, reason, strategy_id, correlation_id
+            )
+            # Off the list now: the first save was stored after all.
+            return outcome in (True, ALREADY_OFF)
+
+    async def _take_off_ta_bot_list(
+        self, url: str, reason: str, strategy_id: str, correlation_id: str
+    ) -> bool | str:
+        """One read and at most one save; also ``NOT_SAVED``.
+
         The list comes from data-manager: ta-bot can answer with a minute-old copy or its built-in list, and
         what is sent here gets saved.
         """
-        async with self._pause_lock(ServiceType.TA_BOT.value, strategy_id):
-            try:
-                config = await self._stored_application_config()
-                payload = build_ta_bot_pause_payload(config, strategy_id, reason)
-                if not config.get("enabled_strategies"):
-                    raise ValueError("the stored list is empty")
-            except Exception as exc:
-                logger.error(
-                    "FAILED_TO_APPLY fail-safe strategy pause for %s: %s",
-                    strategy_id,
-                    str(exc) or type(exc).__name__,
-                    extra={"correlation_id": correlation_id},
-                )
-                return False
-            if strategy_id not in config["enabled_strategies"]:
-                logger.warning(
-                    "FAIL_SAFE_ALREADY_OFF %s is not on the stored list, nothing sent",
-                    strategy_id,
-                    extra={"correlation_id": correlation_id},
-                )
-                return ALREADY_OFF
-            return await self._send_fail_safe_pause(
-                url, payload, strategy_id, correlation_id
+        try:
+            config = await self._stored_application_config()
+            payload = build_ta_bot_pause_payload(config, strategy_id, reason)
+            if not config.get("enabled_strategies"):
+                raise ValueError("the stored list is empty")
+        except Exception as exc:
+            logger.error(
+                "FAILED_TO_APPLY fail-safe strategy pause for %s: %s",
+                strategy_id,
+                str(exc) or type(exc).__name__,
+                extra={"correlation_id": correlation_id},
             )
+            return False
+        if strategy_id not in config["enabled_strategies"]:
+            logger.warning(
+                "FAIL_SAFE_ALREADY_OFF %s is not on the stored list, nothing sent",
+                strategy_id,
+                extra={"correlation_id": correlation_id},
+            )
+            return ALREADY_OFF
+        return await self._send_fail_safe_pause(
+            url, payload, strategy_id, correlation_id
+        )
 
     async def _send_fail_safe_pause(
         self,
@@ -2020,8 +2048,11 @@ class OutputRouter:
         strategy_id: str,
         correlation_id: str,
         method: str = "POST",
-    ) -> bool:
-        """Send the fail-safe pause without blocking the NATS dispatch; true when the service accepted it."""
+    ) -> bool | str:
+        """Send the fail-safe pause without blocking the NATS dispatch; true when the service accepted it.
+
+        ``NOT_SAVED`` when ta-bot says so, false for every other refusal.
+        """
         response = (
             await self.http_client.put(url, json=payload)
             if method == "PUT"
@@ -2054,6 +2085,10 @@ class OutputRouter:
                 await self._apply_validation_error_freeze(
                     strategy_id, correlation_id, body_error
                 )
+            elif method != "PUT" and (
+                isinstance(body_error, dict) and body_error.get("code") == NOT_SAVED
+            ):
+                return NOT_SAVED
             return False
         return True
 
