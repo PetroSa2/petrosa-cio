@@ -340,7 +340,7 @@ async def test_already_off_is_told_when_the_accepted_message_was_lost(
     nats: Any = router.nats_client
     nats.publish.side_effect = RuntimeError("alert path down")
     await router._alert_fail_safe(
-        asyncio.create_task(_answer(True)), TA, _decision(), "d", "c"
+        asyncio.create_task(_answer(True)), TA, "test", "d", "c"
     )
     nats.publish.side_effect = None
     nats.publish.reset_mock()
@@ -374,7 +374,7 @@ async def test_an_unknown_answer_is_told_as_not_confirmed(router: OutputRouter) 
     for answer in (None, "something else", 1):
         router._fail_safe_alerts.clear()
         await router._alert_fail_safe(
-            asyncio.create_task(_answer(answer)), TA, _decision(), "d", "c"
+            asyncio.create_task(_answer(answer)), TA, "test", "d", "c"
         )
 
     assert _told(router) == ["not confirmed"] * 3

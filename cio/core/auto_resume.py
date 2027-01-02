@@ -10,7 +10,7 @@ import logging
 import os
 import time
 from asyncio.locks import Event as AsyncEvent
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -23,7 +23,7 @@ from cio.core.alerting.fr66_alerts import (
     publish_fr66_alert,
 )
 from cio.core.pause_payload import build_ta_bot_resume_payload
-from cio.core.router import OutputRouter
+from cio.core.router import FAIL_SAFE_REASON_PREFIX, OutputRouter
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,16 @@ REPAUSE_WINDOW_SECONDS = 3600
 # flapped pause (record_pause restarts it); a fail-safe pause has no expiry and must never be
 # auto-resumed, so it still clears the entry.
 POLICY_PAUSE_REASON = "non_llm_pause action=pause_strategy"
+# petrosa-cio#538: the stored marker of an emergency pause, a PauseEntry with one of these statuses. Only a
+# switch-on seen at the service ends it. SENDING is never stored.
+EMERGENCY_SENDING = "emergency_sending"
+EMERGENCY = "emergency"
+EMERGENCY_UNCONFIRMED = "emergency_unconfirmed"
+EMERGENCY_STATUSES = frozenset({EMERGENCY_SENDING, EMERGENCY, EMERGENCY_UNCONFIRMED})
+# How long a ta-bot pod can still answer with the list from before a change (its cache holds 60 s).
+TA_BOT_OLD_LIST_SECONDS = 120
+# Waits before the pause list is read again while it was never read since the start of this process.
+FIRST_READ_WAITS = (1.0, 4.0)
 MAX_FLAPS = 3
 MAX_ATTEMPTS = 3
 RETRY_BASE_SECONDS = 300
@@ -183,10 +193,113 @@ class PauseEntry:
             return None
 
 
+def pause_lock_key(service: str, strategy_id: str) -> str:
+    """ta-bot strategies share one stored list, so they share one lock."""
+    return service if service == "ta-bot" else strategy_id
+
+
+def is_emergency_reason(reason: object) -> bool:
+    return isinstance(reason, str) and reason.startswith(FAIL_SAFE_REASON_PREFIX)
+
+
 class LLMPauseRegistry:
     def __init__(self, store: Any, *, clock: Callable[[], float] = time.time):
         self.store = store
         self.clock = clock
+        # Held from the check to the record by every timed pause and every automatic resume (petrosa-cio#545).
+        # shortcut: inside one process, a second CIO replica needs a shared lock.
+        self.locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._emergencies: dict[str, PauseEntry] = {}
+        self._unsaved: set[str] = set()
+        # The pause list as last read, for a read that fails; None until the first good read.
+        self._last_rows: dict[str, str] | None = None
+
+    def begin_emergency(self, strategy_id: str, service: str) -> PauseEntry:
+        """From now on no other write replaces the marker of this strategy, and nothing switches it on."""
+        now = self.clock()
+        marker = PauseEntry(
+            strategy_id, service, EMERGENCY_SENDING, now, now, MIN_PAUSE_SECONDS
+        )
+        self._emergencies[strategy_id] = marker
+        return marker
+
+    async def settle_emergency(self, marker: PauseEntry, accepted: bool) -> None:
+        """Set the result of the emergency pause that ``begin_emergency`` announced, and store it."""
+        strategy_id = marker.strategy_id
+        if accepted or self._emergencies.get(strategy_id) is marker:
+            self._emergencies[strategy_id] = dataclasses.replace(
+                marker,
+                status=EMERGENCY if accepted else EMERGENCY_UNCONFIRMED,
+                last_unavailable_at=self.clock(),
+            )
+            self._unsaved.add(strategy_id)
+        await self.save_emergencies()
+
+    async def save_emergencies(self) -> None:
+        """Store the markers that are not stored yet; what fails is tried again by the resume loop."""
+        for strategy_id in list(self._unsaved):
+            marker = self._emergencies.get(strategy_id)
+            if marker is None or marker.status == EMERGENCY_SENDING:
+                self._unsaved.discard(strategy_id)
+                continue
+            if await self.put(marker) and self._emergencies.get(strategy_id) is marker:
+                self._unsaved.discard(strategy_id)
+
+    async def _stored_emergency(self, strategy_id: str) -> PauseEntry | None:
+        raw = await self._read_row(strategy_id)
+        if not isinstance(raw, str):
+            return None
+        entry = PauseEntry.from_json(raw)
+        if entry is None:
+            raise ValueError("stored pause entry is not readable")
+        return entry if entry.status in EMERGENCY_STATUSES else None
+
+    async def _read_row(self, strategy_id: str) -> Any:
+        """The stored entry; when the read fails, the one from the last good read of the whole list.
+
+        Only this process writes markers, so that one is right, and a failed read is no doubt.
+        shortcut: while two CIO pods run during a rollout, it can miss a marker of the other pod.
+        """
+        for wait in (*FIRST_READ_WAITS, None):
+            try:
+                return await self.store.get(strategy_id)
+            except Exception as exc:
+                self._log_error("emergency", strategy_id, exc)
+                if self._last_rows is not None:
+                    return self._last_rows.get(strategy_id)
+                if wait is None:
+                    raise
+                await asyncio.sleep(wait)
+        return None
+
+    async def emergency(self, strategy_id: str) -> PauseEntry | None:
+        """The marker of an emergency pause; raises when the store cannot tell."""
+        return self._emergencies.get(strategy_id) or await self._stored_emergency(
+            strategy_id
+        )
+
+    def end_emergency(self, marker: PauseEntry) -> None:
+        """The service shows that the strategy was switched on; the next pause replaces the stored marker.
+
+        A newer emergency pause that started meanwhile keeps its own marker.
+        """
+        if self._emergencies.get(marker.strategy_id) is marker:
+            del self._emergencies[marker.strategy_id]
+            self._unsaved.discard(marker.strategy_id)
+        if self._last_rows is not None:
+            self._last_rows.pop(marker.strategy_id, None)
+
+    def ta_bot_list_may_be_old(self) -> bool:
+        """True until shortly after the answer to an emergency pause: a list read from ta-bot can still name
+        that strategy."""
+        return any(
+            marker.service == "ta-bot"
+            and (
+                marker.status == EMERGENCY_SENDING
+                or self.clock() - marker.last_unavailable_at < TA_BOT_OLD_LIST_SECONDS
+            )
+            for marker in self._emergencies.values()
+        )
 
     def _log_error(self, op: str, strategy_id: str, exc: Exception) -> None:
         logger.error(
@@ -201,6 +314,8 @@ class LLMPauseRegistry:
         AUTO_RESUME_REGISTRY_WRITES.add(1, {"result": result})
 
     async def get(self, strategy_id: str) -> PauseEntry | None:
+        if strategy_id in self._emergencies:
+            return dataclasses.replace(self._emergencies[strategy_id])
         try:
             raw = await self.store.get(strategy_id)
             return PauseEntry.from_json(raw) if isinstance(raw, str) else None
@@ -213,6 +328,7 @@ class LLMPauseRegistry:
             values = await self.store.all()
             if not isinstance(values, dict):
                 return []
+            self._last_rows = dict(values)
             entries = []
             for raw in values.values():
                 entry = PauseEntry.from_json(raw) if isinstance(raw, str) else None
@@ -224,6 +340,15 @@ class LLMPauseRegistry:
             return []
 
     async def put(self, entry: PauseEntry) -> bool:
+        if (
+            entry.strategy_id in self._emergencies
+            and entry.status not in EMERGENCY_STATUSES
+        ):
+            logger.info(
+                f"AUTO_RESUME_WRITE_DROPPED strategy_id={entry.strategy_id} "
+                f"status={entry.status} reason=emergency_pause"
+            )
+            return False
         for attempt in range(1, REGISTRY_WRITE_MAX_ATTEMPTS + 1):
             try:
                 await self.store.put(entry.strategy_id, entry.to_json())
@@ -252,7 +377,7 @@ class LLMPauseRegistry:
             entry = (
                 PauseEntry.from_json(existing) if isinstance(existing, str) else None
             )
-            if entry is not None:
+            if entry is not None and entry.status not in EMERGENCY_STATUSES:
                 if reason.startswith("non_llm_pause") and (
                     entry.status == "resumed"
                     or (
@@ -302,10 +427,14 @@ class LLMPauseRegistry:
         ``plan_pause`` runs the same code on a copy, so the expiry sent upstream before the pause
         is applied is the one registered after it (petrosa-cio#435).
         """
-        fresh = entry is None or (
-            entry.status == "resumed"
-            and entry.resumed_at is not None
-            and now - entry.resumed_at >= REPAUSE_WINDOW_SECONDS
+        fresh = (
+            entry is None
+            or entry.status in EMERGENCY_STATUSES
+            or (
+                entry.status == "resumed"
+                and entry.resumed_at is not None
+                and now - entry.resumed_at >= REPAUSE_WINDOW_SECONDS
+            )
         )
         if fresh:
             entry = PauseEntry(
@@ -687,6 +816,18 @@ class AutoResumeLoop:
         detail = "unroutable"
         if base_url:
             try:
+                response = await self.http_client.get(
+                    f"{base_url}/api/v1/strategies/{entry.strategy_id}/state"
+                )
+                if is_emergency_reason(
+                    (response.json().get("data") or {}).get("reason")
+                ):
+                    await self._found_emergency(entry, "renewal")
+                    return True
+            except Exception:
+                # Renewed all the same: an emergency pause without a marker gets an end here (petrosa-cio#538).
+                pass
+            try:
                 response = await self.http_client.put(
                     f"{base_url}/api/v1/strategies/{entry.strategy_id}/state",
                     json={
@@ -713,7 +854,18 @@ class AutoResumeLoop:
         self._metric("upstream_extend_failed")
         return False
 
+    async def _found_emergency(self, entry: PauseEntry, source: str) -> None:
+        """The service holds an emergency pause that the pause list does not know: keep it (petrosa-cio#538)."""
+        logger.warning(
+            f"AUTO_RESUME_STOPPED_BY_EMERGENCY strategy_id={entry.strategy_id} source={source}"
+        )
+        self._metric("stopped_by_emergency")
+        await self.registry.settle_emergency(
+            self.registry.begin_emergency(entry.strategy_id, entry.service), True
+        )
+
     async def tick(self) -> None:
+        await self.registry.save_emergencies()
         now = self.clock()
         entries = sorted(await self.registry.all(), key=lambda entry: entry.paused_at)
         eligible: list[PauseEntry] = []
@@ -772,22 +924,31 @@ class AutoResumeLoop:
         for entry in eligible:
             if resumed >= MAX_RESUMES_PER_TICK:
                 break
-            if await self._recheck_guarded_reasons(entry):
+            lock = self.registry.locks[pause_lock_key(entry.service, entry.strategy_id)]
+            if lock.locked():
+                # A pause is on its way. Waiting here would hold back the other strategies.
                 continue
-            strategy_id = entry.strategy_id
-            if entry.service == "ta-bot" and await self.cache.get(
-                FREEZE_KEY_PREFIX + strategy_id
-            ):
-                continue
-            if not await self.cache.set_if_absent(
-                LOCK_KEY_PREFIX + strategy_id, "1", LOCK_TTL_SECONDS
-            ):
-                continue
-            current = await self.registry.get(strategy_id)
-            if current is None or not self._eligible(current, self.clock()):
-                continue
-            await self._resume_one(current)
-            resumed += 1
+            async with lock:
+                resumed += await self._end_or_renew(entry.strategy_id)
+
+    async def _end_or_renew(self, strategy_id: str) -> bool:
+        """End one pause whose time is over, or renew it; true when a resume was tried. Needs the lock."""
+        entry = await self.registry.get(strategy_id)
+        if entry is None or not self._eligible(entry, self.clock()):
+            return False
+        if await self._recheck_guarded_reasons(entry):
+            return False
+        if entry.service == "ta-bot" and (
+            self.registry.ta_bot_list_may_be_old()
+            or await self.cache.get(FREEZE_KEY_PREFIX + strategy_id)
+        ):
+            return False
+        if not await self.cache.set_if_absent(
+            LOCK_KEY_PREFIX + strategy_id, "1", LOCK_TTL_SECONDS
+        ):
+            return False
+        await self._resume_one(entry)
+        return True
 
     @staticmethod
     def _ta_bot_membership_changes(
@@ -923,6 +1084,9 @@ class AutoResumeLoop:
                         f"realtime-strategies state field state={state.get('state')!r} "
                         "does not prove paused status"
                     )
+                if is_emergency_reason(state.get("reason")):
+                    await self._found_emergency(entry, "state")
+                    return
                 if state.get("changed_by") != expected_changed_by:
                     raise ValueError(
                         f"realtime-strategies state field changed_by={state.get('changed_by')!r} "
@@ -937,6 +1101,14 @@ class AutoResumeLoop:
                 items = body["data"]
                 if entry.service == "ta-bot":
                     items, ta_bot_proven = self._ta_bot_membership_changes(entry, items)
+                    newest = max(
+                        items,
+                        key=lambda item: self._parse_changed_at(item.get("changed_at")),
+                        default={},
+                    )
+                    if is_emergency_reason(newest.get("reason")):
+                        await self._found_emergency(entry, "audit")
+                        return
             parsed: list[tuple[dict[str, Any], float]] = []
             for item in items:
                 if not isinstance(item, dict):

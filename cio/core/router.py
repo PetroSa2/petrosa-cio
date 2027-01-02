@@ -3,8 +3,10 @@ import json
 import logging
 import os
 import time
-from collections.abc import Coroutine
+from collections import defaultdict
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
@@ -29,6 +31,7 @@ from cio.core.drawdown import (
 from cio.core.http_transport import ReadRetryTransport
 from cio.core.internal_headers import internal_headers
 from cio.core.leverage_arbiter import arbitrate_leverage
+from cio.core.log_redaction import redact_url
 from cio.core.metrics import EXECUTE_SIGNAL_PUBLISHED, EXECUTE_SIGNAL_REJECTED
 from cio.core.pause_payload import build_ta_bot_pause_payload
 from cio.core.service_resolver import ServiceType, TargetServiceResolver
@@ -40,8 +43,12 @@ from cio.output.translator import TradeEngineTranslator
 VALIDATION_ERROR_FREEZE_TTL_SECONDS = 300
 # The same emergency pause with the same result is told once in this time; every other strategy gets its own.
 FAIL_SAFE_ALERT_REPEAT_SECONDS = 1800
+FAIL_SAFE_REASON_PREFIX = "CRITICAL_FAIL_SAFE: "
 # Third result of an emergency pause, next to accepted (True) and not confirmed (False).
 ALREADY_OFF = "already off the list"
+# ta-bot's answer when data-manager did not confirm a save, e.g. because another write came first.
+NOT_SAVED = "CONFIG_UNAVAILABLE"
+NOT_SAVED_REPEAT_SECONDS = 1.0
 DRAWDOWN_LIFECYCLE_SAVE_ATTEMPTS = 3
 DRAWDOWN_LIFECYCLE_SAVE_BACKOFF_SECONDS = 0.1
 
@@ -187,7 +194,7 @@ def _log_final_decision_observability(
 
 
 if TYPE_CHECKING:
-    from cio.core.auto_resume import LLMPauseRegistry
+    from cio.core.auto_resume import LLMPauseRegistry, PauseEntry
     from cio.core.position_review_loop import PositionReviewLoop
 
 
@@ -267,8 +274,10 @@ class OutputRouter:
             or os.getenv("DATA_MANAGER_URL")
             or "http://petrosa-data-manager:80"
         )
-        # One fail-safe pause at a time: each one reads the strategy list and writes it back.
-        self._fail_safe_lock = asyncio.Lock()
+        # Used without a pause registry, see _pause_lock.
+        self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # The running writes of emergency-pause markers; a task needs a reference to live.
+        self._marker_writes: set[asyncio.Task[None]] = set()
         self.realtime_pause_mode = self._realtime_mode("CIO_REALTIME_PAUSE_MODE")
         # When each emergency-pause alert was last sent, per strategy and result (petrosa-cio#531).
         self._fail_safe_alerts: dict[tuple[str, bool | str], float] = {}
@@ -621,10 +630,10 @@ class OutputRouter:
             set_decision_context(
                 _span,
                 decision_id=decision_id,
-                strategy_id=strategy_id,
+                strategy_id=redact_url(strategy_id),
                 action=action.value,
-                symbol=context.trigger_payload.get("symbol", ""),
-                correlation_id=correlation_id,
+                symbol=redact_url(str(context.trigger_payload.get("symbol", ""))),
+                correlation_id=redact_url(correlation_id),
             )
         except ImportError:
             pass
@@ -936,233 +945,257 @@ class OutputRouter:
             )
 
             if base_url is not None and not is_realtime_shadow:
-                use_lifecycle_endpoint = (
-                    target_service == ServiceType.REALTIME_STRATEGIES
-                )
-                use_application_config = target_service == ServiceType.TA_BOT
-                pause_request_built = True
-                if use_lifecycle_endpoint:
-                    payload = {
-                        "state": "paused",
-                        "reason": "CIO_PAUSE: "
-                        + (decision.justification or "automated pause"),
-                        "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
-                        # The expiry the registry will record for this pause, plus the backstop
-                        # (#435): realtime-strategies throttles a second lifecycle PUT, so the
-                        # first one must already carry an escalated or restarted expiry.
-                        # _align_realtime_pause_expiry stays the fallback (#422).
-                        "expires_at": await self._planned_upstream_expiry(
-                            strategy_id,
-                            target_service.value,
-                            restart=not is_llm_unavailable,
-                        ),
-                    }
-                    url = f"{base_url}/api/v1/strategies/{strategy_id}/state"
-                elif use_application_config:
-                    try:
-                        application_url = f"{base_url}/api/v1/config/application"
-                        payload = build_ta_bot_pause_payload(
-                            await self._application_config(application_url),
-                            strategy_id,
-                            "CIO_PAUSE: "
+                # From the check to the record, so that no automatic resume or other pause comes
+                # in between (petrosa-cio#545).
+                async with self._pause_lock(target_service.value, strategy_id):
+                    use_lifecycle_endpoint = (
+                        target_service == ServiceType.REALTIME_STRATEGIES
+                    )
+                    use_application_config = target_service == ServiceType.TA_BOT
+                    in_force: bool | str = False
+                    if not is_dry_run:
+                        in_force = await self._emergency_pause_in_force(
+                            strategy_id, target_service.value, base_url, correlation_id
+                        )
+                    pause_request_built = in_force is False
+                    if not pause_request_built:
+                        pass
+                    elif use_lifecycle_endpoint:
+                        payload = {
+                            "state": "paused",
+                            "reason": "CIO_PAUSE: "
                             + (decision.justification or "automated pause"),
-                        )
-                        url = application_url
-                    except Exception as e:
-                        logger.error(
-                            "Failed to build strategy pause payload for %s: %s",
-                            strategy_id,
-                            e,
-                            extra={"correlation_id": correlation_id},
-                        )
-                        pause_request_built = False
-                else:
-                    payload = {
-                        "parameters": {"enabled": False},
-                        "changed_by": f"petrosa-cio:{strategy_id}",
-                        "reason": "CIO_PAUSE: "
-                        + (decision.justification or "automated pause"),
-                        "validate_only": False,
-                    }
-                    url = f"{base_url}/api/v1/strategies/{strategy_id}/config"
-
-                # Tuning freezes must never suppress lifecycle pauses. The legacy
-                # TA-bot config path retains its existing deduplication behavior.
-                _pause_already_frozen = False
-                if not use_lifecycle_endpoint:
-                    _pause_freeze_key = f"cio:freeze:{strategy_id}"
-                    _pause_already_frozen = bool(
-                        self.cache and await self.cache.get(_pause_freeze_key)
-                    )
-                if not pause_request_built:
-                    # Nothing to send, no freeze and no registry entry: the next
-                    # decision tries again. The audit steps below still run.
-                    pass
-                elif _pause_already_frozen:
-                    logger.info(
-                        "PAUSE_SKIPPED: strategy %s already frozen — dedup active",
-                        strategy_id,
-                        extra={"correlation_id": correlation_id},
-                    )
-                elif is_dry_run:
-                    logger.info(
-                        f"[SHADOW MODE] Would have paused strategy via REST to {url}",
-                        extra={
-                            "correlation_id": correlation_id,
-                            "strategy_id": strategy_id,
-                            "payload": payload,
-                        },
-                    )
-                else:
-                    try:
-                        response = (
-                            await self.http_client.put(url, json=payload)
-                            if use_lifecycle_endpoint
-                            else await self.http_client.post(url, json=payload)
-                        )
-
-                        # petrosa-cio#214 (defect 4): same body-vs-status gap
-                        # as MODIFY_PARAMS — a 2xx status does not mean the
-                        # pause was actually accepted.
-                        body_failed, body_error = self._response_reports_failure(
-                            response
-                        )
-
-                        # d. If response status >= 400 OR the body reports
-                        # failure: log FAILED_TO_APPLY, do NOT set the
-                        # freeze lock — leave CIO free to retry the pause.
-                        if response.status_code >= 400 or body_failed:
-                            logger.error(
-                                "FAILED_TO_APPLY strategy pause for %s. Status: %s, "
-                                "Body: %s, Payload: %s, body_reported_failure=%s, "
-                                "validation_detail=%s",
+                            "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
+                            # The expiry the registry will record for this pause, plus the backstop
+                            # (#435): realtime-strategies throttles a second lifecycle PUT, so the
+                            # first one must already carry an escalated or restarted expiry.
+                            # _align_realtime_pause_expiry stays the fallback (#422).
+                            "expires_at": await self._planned_upstream_expiry(
                                 strategy_id,
-                                response.status_code,
-                                self._bounded_text(response.text),
-                                self._bounded_text(payload),
-                                body_failed,
-                                body_error,
-                                extra={
-                                    "correlation_id": correlation_id,
-                                    "body_reported_failure": body_failed,
-                                },
+                                target_service.value,
+                                restart=not is_llm_unavailable,
+                            ),
+                        }
+                        url = f"{base_url}/api/v1/strategies/{strategy_id}/state"
+                    elif use_application_config:
+                        try:
+                            application_url = f"{base_url}/api/v1/config/application"
+                            payload = build_ta_bot_pause_payload(
+                                await self._timed_pause_config(application_url),
+                                strategy_id,
+                                "CIO_PAUSE: "
+                                + (decision.justification or "automated pause"),
                             )
-
-                            # The lifecycle endpoint owns pause throttling. Only
-                            # the legacy config path writes the tuning freeze.
-                            if (
-                                response.status_code == 429
-                                and not use_lifecycle_endpoint
-                            ):
-                                await self._apply_rate_limit_freeze(
-                                    strategy_id, correlation_id, response
-                                )
-                            elif (
-                                not use_lifecycle_endpoint
-                                and body_failed
-                                and isinstance(body_error, dict)
-                                and body_error.get("code") == "VALIDATION_ERROR"
-                            ):
-                                await self._apply_validation_error_freeze(
-                                    strategy_id, correlation_id, body_error
-                                )
-                        else:
-                            # e. If response 2xx AND the body agrees (or is
-                            # silent): log SUCCESS, then set freeze in
-                            # Redis (AC3)
-                            logger.info(
-                                "SUCCESS: Strategy %s paused via REST",
+                            url = application_url
+                        except Exception as e:
+                            logger.error(
+                                "Failed to build strategy pause payload for %s: %s",
                                 strategy_id,
+                                e,
                                 extra={"correlation_id": correlation_id},
                             )
-                            if self.cache and not use_lifecycle_endpoint:
-                                freeze_key = f"cio:freeze:{strategy_id}"
-                                await self.cache.set(freeze_key, "LOCKED", ttl=1800)
+                            pause_request_built = False
+                    else:
+                        payload = {
+                            "parameters": {"enabled": False},
+                            "changed_by": f"petrosa-cio:{strategy_id}",
+                            "reason": "CIO_PAUSE: "
+                            + (decision.justification or "automated pause"),
+                            "validate_only": False,
+                        }
+                        url = f"{base_url}/api/v1/strategies/{strategy_id}/config"
+
+                    # Tuning freezes must never suppress lifecycle pauses. The legacy
+                    # TA-bot config path retains its existing deduplication behavior.
+                    _pause_already_frozen = False
+                    if not use_lifecycle_endpoint:
+                        _pause_freeze_key = f"cio:freeze:{strategy_id}"
+                        _pause_already_frozen = bool(
+                            self.cache and await self.cache.get(_pause_freeze_key)
+                        )
+                    if not pause_request_built:
+                        # Nothing to send, no freeze and no registry entry: the next
+                        # decision tries again. The audit steps below still run.
+                        pass
+                    elif _pause_already_frozen:
+                        logger.info(
+                            "PAUSE_SKIPPED: strategy %s already frozen — dedup active",
+                            strategy_id,
+                            extra={"correlation_id": correlation_id},
+                        )
+                    elif is_dry_run:
+                        logger.info(
+                            f"[SHADOW MODE] Would have paused strategy via REST to {url}",
+                            extra={
+                                "correlation_id": correlation_id,
+                                "strategy_id": strategy_id,
+                                "payload": payload,
+                            },
+                        )
+                    else:
+                        try:
+                            response = (
+                                await self.http_client.put(url, json=payload)
+                                if use_lifecycle_endpoint
+                                else await self.http_client.post(url, json=payload)
+                            )
+
+                            # petrosa-cio#214 (defect 4): same body-vs-status gap
+                            # as MODIFY_PARAMS — a 2xx status does not mean the
+                            # pause was actually accepted.
+                            body_failed, body_error = self._response_reports_failure(
+                                response
+                            )
+
+                            # d. If response status >= 400 OR the body reports
+                            # failure: log FAILED_TO_APPLY, do NOT set the
+                            # freeze lock — leave CIO free to retry the pause.
+                            if response.status_code >= 400 or body_failed:
+                                logger.error(
+                                    "FAILED_TO_APPLY strategy pause for %s. Status: %s, "
+                                    "Body: %s, Payload: %s, body_reported_failure=%s, "
+                                    "validation_detail=%s",
+                                    strategy_id,
+                                    response.status_code,
+                                    self._bounded_text(response.text),
+                                    self._bounded_text(payload),
+                                    body_failed,
+                                    body_error,
+                                    extra={
+                                        "correlation_id": correlation_id,
+                                        "body_reported_failure": body_failed,
+                                    },
+                                )
+
+                                # The lifecycle endpoint owns pause throttling. Only
+                                # the legacy config path writes the tuning freeze.
+                                if (
+                                    response.status_code == 429
+                                    and not use_lifecycle_endpoint
+                                ):
+                                    await self._apply_rate_limit_freeze(
+                                        strategy_id, correlation_id, response
+                                    )
+                                elif (
+                                    not use_lifecycle_endpoint
+                                    and body_failed
+                                    and isinstance(body_error, dict)
+                                    and body_error.get("code") == "VALIDATION_ERROR"
+                                ):
+                                    await self._apply_validation_error_freeze(
+                                        strategy_id, correlation_id, body_error
+                                    )
+                            else:
+                                # e. If response 2xx AND the body agrees (or is
+                                # silent): log SUCCESS, then set freeze in
+                                # Redis (AC3)
                                 logger.info(
-                                    "Pause freeze set for %s (1800s)",
+                                    "SUCCESS: Strategy %s paused via REST",
                                     strategy_id,
                                     extra={"correlation_id": correlation_id},
                                 )
-                            if self.pause_registry is not None:
-                                service = TargetServiceResolver.resolve(
-                                    self._resolve_routing_strategy_id(
-                                        context, strategy_id
+                                if self.cache and not use_lifecycle_endpoint:
+                                    freeze_key = f"cio:freeze:{strategy_id}"
+                                    await self.cache.set(freeze_key, "LOCKED", ttl=1800)
+                                    logger.info(
+                                        "Pause freeze set for %s (1800s)",
+                                        strategy_id,
+                                        extra={"correlation_id": correlation_id},
                                     )
-                                ).value
-                                evidence = (
-                                    self.evaluator_subscriber.pause_evidence()
-                                    if self.evaluator_subscriber is not None
-                                    else {}
-                                )
-                                pause_reason = "automated pause"
-                                if evidence:
-                                    pause_reason = "; ".join(
-                                        f"{subsystem}: {details.get('reason') or details.get('verdict', 'unhealthy')}"
-                                        for subsystem, details in evidence.items()
+                                if self.pause_registry is not None:
+                                    service = TargetServiceResolver.resolve(
+                                        self._resolve_routing_strategy_id(
+                                            context, strategy_id
+                                        )
+                                    ).value
+                                    evidence = (
+                                        self.evaluator_subscriber.pause_evidence()
+                                        if self.evaluator_subscriber is not None
+                                        else {}
                                     )
-                                if not is_llm_unavailable:
-                                    # Only now: a pause that was not applied must leave the
-                                    # entry of an older pause, or nothing ends that one (#527).
-                                    from cio.core.auto_resume import POLICY_PAUSE_REASON
+                                    pause_reason = "automated pause"
+                                    if evidence:
+                                        pause_reason = "; ".join(
+                                            f"{subsystem}: {details.get('reason') or details.get('verdict', 'unhealthy')}"
+                                            for subsystem, details in evidence.items()
+                                        )
+                                    if not is_llm_unavailable:
+                                        # Only now: a pause that was not applied must leave the
+                                        # entry of an older pause, or nothing ends that one (#527).
+                                        from cio.core.auto_resume import (
+                                            POLICY_PAUSE_REASON,
+                                        )
 
-                                    await self.pause_registry.remove(
-                                        strategy_id, POLICY_PAUSE_REASON
+                                        await self.pause_registry.remove(
+                                            strategy_id, POLICY_PAUSE_REASON
+                                        )
+                                    entry = await self.pause_registry.record_pause(
+                                        strategy_id,
+                                        service,
+                                        reason=pause_reason,
+                                        guarded_evidence=evidence,
+                                        restart=not is_llm_unavailable,
                                     )
-                                entry = await self.pause_registry.record_pause(
-                                    strategy_id,
-                                    service,
-                                    reason=pause_reason,
-                                    guarded_evidence=evidence,
-                                    restart=not is_llm_unavailable,
-                                )
-                                if use_lifecycle_endpoint:
+                                    if use_lifecycle_endpoint:
+                                        self._log_pause_expiry_sent(
+                                            strategy_id, payload, entry, correlation_id
+                                        )
+                                    if entry is not None and use_lifecycle_endpoint:
+                                        await self._align_realtime_pause_expiry(
+                                            url, payload, entry, correlation_id
+                                        )
+                                    if entry is not None:
+                                        await self.nats_client.publish(
+                                            f"cio.lifecycle.pause.paused.{strategy_id}",
+                                            json.dumps(
+                                                {
+                                                    "event": "paused",
+                                                    "strategy_id": strategy_id,
+                                                    "service": service,
+                                                    "status": entry.status,
+                                                    "expires_at": entry.expires_at,
+                                                    "next_recheck_at": entry.next_recheck_at,
+                                                    "reason": entry.pause_reason,
+                                                    "guarded_evidence": entry.guarded_evidence,
+                                                }
+                                            ).encode(),
+                                        )
+                                elif use_lifecycle_endpoint:
                                     self._log_pause_expiry_sent(
-                                        strategy_id, payload, entry, correlation_id
+                                        strategy_id, payload, None, correlation_id
                                     )
-                                if entry is not None and use_lifecycle_endpoint:
-                                    await self._align_realtime_pause_expiry(
-                                        url, payload, entry, correlation_id
-                                    )
-                                if entry is not None:
-                                    await self.nats_client.publish(
-                                        f"cio.lifecycle.pause.paused.{strategy_id}",
-                                        json.dumps(
-                                            {
-                                                "event": "paused",
-                                                "strategy_id": strategy_id,
-                                                "service": service,
-                                                "status": entry.status,
-                                                "expires_at": entry.expires_at,
-                                                "next_recheck_at": entry.next_recheck_at,
-                                                "reason": entry.pause_reason,
-                                                "guarded_evidence": entry.guarded_evidence,
-                                            }
-                                        ).encode(),
-                                    )
-                            elif use_lifecycle_endpoint:
-                                self._log_pause_expiry_sent(
-                                    strategy_id, payload, None, correlation_id
-                                )
-                    except Exception as e:
-                        # #209 (AC4): several httpx exceptions (and some
-                        # connection-reset errors) stringify to "" — logging
-                        # bare str(e) then produces the misleading empty-tail
-                        # "Error applying strategy pause via REST: " line
-                        # that gives on-call zero signal. Same pattern as
-                        # context_builder.py's _fetch_strategy_stats /
-                        # _fetch_regime exc_type+detail logging (#197).
-                        exc_type = type(e).__name__
-                        detail = str(e) or "<empty>"
-                        logger.error(
-                            "Error applying strategy pause via REST: "
-                            "exc_type=%s detail=%s",
-                            exc_type,
-                            detail,
-                            extra={
-                                "correlation_id": correlation_id,
-                                "exc_type": exc_type,
-                            },
-                        )
+                        except Exception as e:
+                            # #209 (AC4): several httpx exceptions (and some
+                            # connection-reset errors) stringify to "" — logging
+                            # bare str(e) then produces the misleading empty-tail
+                            # "Error applying strategy pause via REST: " line
+                            # that gives on-call zero signal. Same pattern as
+                            # context_builder.py's _fetch_strategy_stats /
+                            # _fetch_regime exc_type+detail logging (#197).
+                            exc_type = type(e).__name__
+                            detail = str(e) or "<empty>"
+                            logger.error(
+                                "Error applying strategy pause via REST: "
+                                "exc_type=%s detail=%s",
+                                exc_type,
+                                detail,
+                                extra={
+                                    "correlation_id": correlation_id,
+                                    "exc_type": exc_type,
+                                },
+                            )
+                if isinstance(in_force, str):
+                    # After the lock: an emergency pause takes it itself.
+                    self._start_emergency_pause(
+                        context,
+                        base_url,
+                        strategy_id,
+                        f"{in_force}; a timed pause was asked for: "
+                        + (decision.justification or "automated pause"),
+                        in_force,
+                        decision_id,
+                        correlation_id,
+                    )
         elif action == ActionType.ESCALATE:
             dispatch_tasks_data.append(
                 (f"cio.escalation.{strategy_id}", decision.model_dump_json().encode())
@@ -1230,7 +1263,6 @@ class OutputRouter:
             dispatch_tasks_data.append(
                 (f"cio.failure.{strategy_id}", decision.model_dump_json().encode())
             )
-            pause_task: asyncio.Task[bool | str] | None = None
             # 2. Trigger Strategy Pause via REST (Double-lock). petrosa-cio#200:
             # skip the REST call (rather than guessing a target) when the
             # strategy can't be routed — the NATS failure signal above still
@@ -1241,52 +1273,18 @@ class OutputRouter:
                 correlation_id=correlation_id,
                 action_name="FAIL_SAFE",
             )
-            if base_url is not None:
-                target_service = TargetServiceResolver.resolve(
-                    self._resolve_routing_strategy_id(context, strategy_id)
-                )
-                use_lifecycle_endpoint = (
-                    target_service == ServiceType.REALTIME_STRATEGIES
-                )
-                reason = "CRITICAL_FAIL_SAFE: " + (
-                    decision.justification or "system failure"
-                )
-                if not is_dry_run:
-                    fail_safe_task: Coroutine[Any, Any, bool | str]
-                    if use_lifecycle_endpoint:
-                        fail_safe_task = self._send_fail_safe_pause(
-                            f"{base_url}/api/v1/strategies/{strategy_id}/state",
-                            {
-                                "state": "paused",
-                                "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
-                                "reason": reason,
-                            },
-                            strategy_id,
-                            correlation_id,
-                            "PUT",
-                        )
-                    else:
-                        fail_safe_task = self._send_ta_bot_fail_safe_pause(
-                            f"{base_url}/api/v1/config/application",
-                            reason,
-                            strategy_id,
-                            correlation_id,
-                        )
-                    try:
-                        # We don't await here to not block the NATS publish
-                        pause_task = asyncio.create_task(fail_safe_task)
-                    except Exception as e:
-                        fail_safe_task.close()
-                        logger.error(f"Failed to fire fail-safe REST pause: {e}")
             if not is_dry_run:
-                alert = self._alert_fail_safe(
-                    pause_task, strategy_id, decision, decision_id, correlation_id
+                # We don't await the pause or its alert here to not block the NATS publish
+                self._start_emergency_pause(
+                    context,
+                    base_url,
+                    strategy_id,
+                    decision.justification or "system failure",
+                    decision.failure_cause
+                    or "not an error, the decision step asked for the pause",
+                    decision_id,
+                    correlation_id,
                 )
-                try:
-                    asyncio.create_task(alert)
-                except Exception as e:
-                    alert.close()
-                    logger.error(f"Failed to fire emergency-pause alert: {e}")
 
         # 2b. Audit copy on cio.decision.audit.<action> — feeds the CIO
         # health evaluator (P7.1, #610) and is the Phase-2 substrate for
@@ -1771,6 +1769,217 @@ class OutputRouter:
         body = response.json()
         return body.get("data", {}) if isinstance(body, dict) else {}
 
+    async def _timed_pause_config(self, application_url: str) -> dict[str, Any]:
+        """ta-bot's settings for a timed pause.
+
+        Right after an emergency pause a ta-bot pod can still answer with the older list. Sent back, it would
+        switch that strategy on again, so the list then comes from data-manager (petrosa-cio#538).
+        """
+        registry = self.pause_registry
+        if registry is not None and registry.ta_bot_list_may_be_old() is True:
+            return await self._stored_application_config()
+        return await self._application_config(application_url)
+
+    async def _stored_application_config(self) -> dict[str, Any]:
+        return await self._application_config(
+            f"{self.data_manager_url}/api/v1/config/application",
+            headers=internal_headers(),
+        )
+
+    def _pause_lock(self, service: str, strategy_id: str) -> asyncio.Lock:
+        """The lock that timed pauses, emergency pauses of ta-bot strategies and automatic resumes share."""
+        from cio.core.auto_resume import pause_lock_key
+
+        locks = (
+            self._locks if self.pause_registry is None else self.pause_registry.locks
+        )
+        return locks[pause_lock_key(service, strategy_id)]
+
+    async def _emergency_pause_in_force(
+        self, strategy_id: str, service: str, base_url: str, correlation_id: str
+    ) -> bool | str:
+        """Whether a timed pause would give an emergency pause an end, so it must not be sent (petrosa-cio#538).
+
+        False when nothing speaks for an emergency pause or the service shows that the strategy was switched
+        on again. True when one is in force. A text when that is in doubt, with the reason: the strategy then
+        gets a pause without an end.
+        """
+        from cio.core.auto_resume import (
+            EMERGENCY,
+            EMERGENCY_SENDING,
+            EMERGENCY_STATUSES,
+        )
+
+        registry = self.pause_registry
+        marker: PauseEntry | None = None
+        doubt = ""
+        if registry is not None:
+            try:
+                found = await registry.emergency(strategy_id)
+                if getattr(found, "status", None) in EMERGENCY_STATUSES:
+                    marker = found
+            except Exception:
+                doubt = "CIO could not read its pause list"
+        if marker is not None and marker.status not in (EMERGENCY, EMERGENCY_SENDING):
+            doubt = "an earlier emergency pause was not confirmed"
+        on: bool | None
+        if marker is not None and marker.status == EMERGENCY_SENDING:
+            on = False
+        elif service == ServiceType.REALTIME_STRATEGIES.value:
+            on = await self._realtime_is_on(
+                f"{base_url}/api/v1/strategies/{strategy_id}/state", marker
+            )
+        elif marker is None and not doubt:
+            on = True
+        else:
+            try:
+                config = await self._stored_application_config()
+                listed = config["enabled_strategies"]
+                # data-manager can answer a failed read with an empty list.
+                on = strategy_id in listed if listed else None
+            except Exception:
+                on = None
+        in_force: bool | str = not on
+        if on is None:
+            in_force = (
+                f"{doubt}, and the service does not show whether that pause is in force"
+                if doubt
+                else marker is not None
+            )
+        if in_force:
+            logger.warning(
+                "PAUSE_HELD_BY_EMERGENCY strategy_id=%s: no timed pause sent, only a person ends the "
+                "emergency pause%s",
+                strategy_id,
+                f". In doubt: {in_force}" if isinstance(in_force, str) else "",
+                extra={"correlation_id": correlation_id},
+            )
+        elif marker is not None and registry is not None:
+            registry.end_emergency(marker)
+        return in_force
+
+    async def _realtime_is_on(
+        self, url: str, marker: "PauseEntry | None"
+    ) -> bool | None:
+        """True when a timed pause may be sent, False when the strategy is paused without an end, None when the
+        answer proves neither.
+
+        The state realtime-strategies stores is asked every time: it also shows an emergency pause that CIO has
+        no marker of, and a pause or a switch-on by a person.
+        """
+        from cio.core.auto_resume import EMERGENCY, AutoResumeLoop
+
+        try:
+            response = await self.http_client.get(url)
+            failed, _ = self._response_reports_failure(response)
+            state = response.json()["data"]
+            if response.status_code >= 400 or failed or not isinstance(state, dict):
+                return None
+        except Exception:
+            return None
+        if state.get("state") == "paused" and state.get("expires_at") is None:
+            return False
+        confirmed = marker is not None and marker.status == EMERGENCY
+        if state.get("state") != "running" and (
+            state.get("state") != "paused" or confirmed
+        ):
+            return None  # a newer pause with an end is no sign that a person ended a confirmed one
+        # The service answers "running" without a time when it cannot read its store, and up to a minute
+        # old answers from its cache: only a change after the marker counts.
+        since = 0.0 if marker is None else marker.paused_at
+        if AutoResumeLoop._changed_after_pause(state.get("changed_at"), since):
+            return True
+        return None
+
+    def _start_emergency_pause(
+        self,
+        context: TriggerContext,
+        base_url: str | None,
+        strategy_id: str,
+        justification: str,
+        cause: str,
+        decision_id: str,
+        correlation_id: str,
+    ) -> None:
+        """Send a pause without an end and tell a person, both on the side."""
+        pause_task: asyncio.Task[bool | str] | None = None
+        if base_url is not None:
+            target_service = TargetServiceResolver.resolve(
+                self._resolve_routing_strategy_id(context, strategy_id)
+            )
+            reason = FAIL_SAFE_REASON_PREFIX + justification
+            send: Callable[[], Coroutine[Any, Any, bool | str]]
+            if target_service == ServiceType.REALTIME_STRATEGIES:
+                send = partial(
+                    self._send_fail_safe_pause,
+                    f"{base_url}/api/v1/strategies/{strategy_id}/state",
+                    {
+                        "state": "paused",
+                        "changed_by": f"petrosa-cio:lifecycle:{strategy_id}",
+                        "reason": reason,
+                    },
+                    strategy_id,
+                    correlation_id,
+                    "PUT",
+                )
+            else:
+                send = partial(
+                    self._send_ta_bot_fail_safe_pause,
+                    f"{base_url}/api/v1/config/application",
+                    reason,
+                    strategy_id,
+                    correlation_id,
+                )
+            fail_safe_task = self._send_and_mark_emergency(
+                send, target_service.value, strategy_id
+            )
+            try:
+                pause_task = asyncio.create_task(fail_safe_task)
+            except Exception as e:
+                fail_safe_task.close()
+                logger.error(f"Failed to fire fail-safe REST pause: {e}")
+        alert = self._alert_fail_safe(
+            pause_task, strategy_id, cause, decision_id, correlation_id
+        )
+        try:
+            asyncio.create_task(alert)
+        except Exception as e:
+            alert.close()
+            logger.error(f"Failed to fire emergency-pause alert: {e}")
+
+    async def _send_and_mark_emergency(
+        self,
+        send: Callable[[], Coroutine[Any, Any, bool | str]],
+        service: str,
+        strategy_id: str,
+    ) -> bool | str:
+        """Send an emergency pause and keep its marker, so that only a person ends it (petrosa-cio#538)."""
+        registry = self.pause_registry
+        if registry is None:
+            return await send()
+        marker = registry.begin_emergency(strategy_id, service)
+        outcome: bool | str = False
+        try:
+            # A realtime emergency pause does not wait for a request on its way, it goes out again after it.
+            lock = self._pause_lock(service, strategy_id)
+            crossed = (
+                service == ServiceType.REALTIME_STRATEGIES.value
+                and lock.locked() is True
+            )
+            outcome = await send()
+            if crossed:
+                outcome = False
+                async with lock:
+                    outcome = await send()
+            return outcome
+        finally:
+            # Not awaited: a slow store must not delay the alert.
+            write = asyncio.create_task(
+                registry.settle_emergency(marker, outcome in (True, ALREADY_OFF))
+            )
+            self._marker_writes.add(write)
+            write.add_done_callback(self._marker_writes.discard)
+
     async def _send_ta_bot_fail_safe_pause(
         self, url: str, reason: str, strategy_id: str, correlation_id: str
     ) -> bool | str:
@@ -1779,36 +1988,58 @@ class OutputRouter:
         True when ta-bot accepted it, ``ALREADY_OFF`` when the stored list was read and does not name the
         strategy, false in every other case.
 
+        A save that was not confirmed is repeated once, from a new read: the same request again would undo what
+        another write changed meanwhile (petrosa-cio#553).
+        """
+        async with self._pause_lock(ServiceType.TA_BOT.value, strategy_id):
+            outcome = await self._take_off_ta_bot_list(
+                url, reason, strategy_id, correlation_id
+            )
+            if outcome != NOT_SAVED:
+                return outcome
+            await asyncio.sleep(NOT_SAVED_REPEAT_SECONDS)
+            logger.warning(
+                "FAIL_SAFE_REPEAT %s, the first save was not confirmed",
+                strategy_id,
+                extra={"correlation_id": correlation_id},
+            )
+            outcome = await self._take_off_ta_bot_list(
+                url, reason, strategy_id, correlation_id
+            )
+            # Off the list now: the first save was stored after all.
+            return outcome in (True, ALREADY_OFF)
+
+    async def _take_off_ta_bot_list(
+        self, url: str, reason: str, strategy_id: str, correlation_id: str
+    ) -> bool | str:
+        """One read and at most one save; also ``NOT_SAVED``.
+
         The list comes from data-manager: ta-bot can answer with a minute-old copy or its built-in list, and
         what is sent here gets saved.
         """
-        async with self._fail_safe_lock:
-            try:
-                config = await self._application_config(
-                    f"{self.data_manager_url}/api/v1/config/application",
-                    headers=internal_headers(),
-                )
-                payload = build_ta_bot_pause_payload(config, strategy_id, reason)
-                if not config.get("enabled_strategies"):
-                    raise ValueError("the stored list is empty")
-            except Exception as exc:
-                logger.error(
-                    "FAILED_TO_APPLY fail-safe strategy pause for %s: %s",
-                    strategy_id,
-                    str(exc) or type(exc).__name__,
-                    extra={"correlation_id": correlation_id},
-                )
-                return False
-            if strategy_id not in config["enabled_strategies"]:
-                logger.warning(
-                    "FAIL_SAFE_ALREADY_OFF %s is not on the stored list, nothing sent",
-                    strategy_id,
-                    extra={"correlation_id": correlation_id},
-                )
-                return ALREADY_OFF
-            return await self._send_fail_safe_pause(
-                url, payload, strategy_id, correlation_id
+        try:
+            config = await self._stored_application_config()
+            payload = build_ta_bot_pause_payload(config, strategy_id, reason)
+            if not config.get("enabled_strategies"):
+                raise ValueError("the stored list is empty")
+        except Exception as exc:
+            logger.error(
+                "FAILED_TO_APPLY fail-safe strategy pause for %s: %s",
+                strategy_id,
+                str(exc) or type(exc).__name__,
+                extra={"correlation_id": correlation_id},
             )
+            return False
+        if strategy_id not in config["enabled_strategies"]:
+            logger.warning(
+                "FAIL_SAFE_ALREADY_OFF %s is not on the stored list, nothing sent",
+                strategy_id,
+                extra={"correlation_id": correlation_id},
+            )
+            return ALREADY_OFF
+        return await self._send_fail_safe_pause(
+            url, payload, strategy_id, correlation_id
+        )
 
     async def _send_fail_safe_pause(
         self,
@@ -1817,8 +2048,11 @@ class OutputRouter:
         strategy_id: str,
         correlation_id: str,
         method: str = "POST",
-    ) -> bool:
-        """Send the fail-safe pause without blocking the NATS dispatch; true when the service accepted it."""
+    ) -> bool | str:
+        """Send the fail-safe pause without blocking the NATS dispatch; true when the service accepted it.
+
+        ``NOT_SAVED`` when ta-bot says so, false for every other refusal.
+        """
         response = (
             await self.http_client.put(url, json=payload)
             if method == "PUT"
@@ -1851,6 +2085,10 @@ class OutputRouter:
                 await self._apply_validation_error_freeze(
                     strategy_id, correlation_id, body_error
                 )
+            elif method != "PUT" and (
+                isinstance(body_error, dict) and body_error.get("code") == NOT_SAVED
+            ):
+                return NOT_SAVED
             return False
         return True
 
@@ -1858,7 +2096,7 @@ class OutputRouter:
         self,
         pause_task: asyncio.Task[bool | str] | None,
         strategy_id: str,
-        decision: DecisionResult,
+        cause: str,
         decision_id: str,
         correlation_id: str,
     ) -> None:
@@ -1896,8 +2134,7 @@ class OutputRouter:
         if outcome is True:
             result = (
                 "CIO sent an emergency pause and the service accepted it. Check now whether the strategy is on. "
-                "This pause has no end time: if the strategy is off, it stays off until a person switches it on "
-                "or a later timed pause replaces this one."
+                "This pause has no end time: if the strategy is off, it stays off until a person switches it on."
             )
         elif outcome == ALREADY_OFF:
             result = (
@@ -1918,7 +2155,7 @@ class OutputRouter:
                 decision_id=decision_id,
                 justification=(
                     f"{result} "
-                    f"Cause: {decision.failure_cause or 'not an error, the decision step asked for the pause'} "
+                    f"Cause: {cause} "
                     f"(CIO log, correlation id {correlation_id})."
                 ),
             ),

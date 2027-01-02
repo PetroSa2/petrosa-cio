@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -33,18 +35,26 @@ class TelegramChannel:
     ) -> None:
         self._bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")
         self._chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
+        self._limit_ends = 0.0
 
     @property
     def is_configured(self) -> bool:
         return bool(self._bot_token and self._chat_id)
 
-    async def send(self, text: str, extra: dict[str, Any] | None = None) -> bool:
+    async def send(
+        self,
+        text: str,
+        extra: dict[str, Any] | None = None,
+        between_tries: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
         """Send *text* to the configured chat. Returns True on HTTP 200.
 
         Tries again after a 429 (waiting as long as Telegram asks), a 5xx, a timeout or a connection error. The
         caller waits meanwhile, so messages behind this one do not run into the same limit. It gives up after
         ``MAX_TRIES`` tries of at most ``TRY_SECONDS`` with waits of at most ``MAX_WAIT_SECONDS`` between them:
-        630 seconds in all.
+        630 seconds in all, and up to ``MAX_WAIT_SECONDS`` more when Telegram's limit ended the message before.
+
+        ``between_tries`` runs after each wait, before the next try: something more urgent can go out there.
 
         Never raises — all exceptions are caught, logged, and returned as
         ``False`` so the caller's subscribe loop stays alive.
@@ -63,6 +73,10 @@ class TelegramChannel:
             "parse_mode": "HTML",
         }
         for attempt in range(1, MAX_TRIES + 1):
+            while (rest := self._limit_ends - time.monotonic()) > 0:
+                await asyncio.sleep(rest)
+                if between_tries is not None:
+                    await between_tries()
             wait = min(4.0**attempt, MAX_WAIT_SECONDS)
             try:
                 # The timeout of the HTTP library is per read: a slow trickle would never end.
@@ -92,6 +106,11 @@ class TelegramChannel:
                     failure,
                 )
                 await asyncio.sleep(wait)
+                if between_tries is not None:
+                    await between_tries()
+            elif failure.startswith("status=429"):
+                # This message waits no longer, but the limit holds for the next one too.
+                self._limit_ends = time.monotonic() + wait
         logger.warning("telegram_send_failed %s", failure)
         return False
 

@@ -152,6 +152,7 @@ async def test_nats_subscription_with_wildcard():
             "cio.main.attach_logging_handler", return_value=True
         ) as mock_attach_handler,
         patch("cio.main.setup_telemetry", return_value=True),
+        patch("cio.main.AlertsConsumer", return_value=AsyncMock()),
         patch("cio.main.NATSListener") as MockNATSListener,
         patch("cio.main.NATS", return_value=mock_nc),
         patch("redis.asyncio.from_url", return_value=mock_redis),
@@ -259,6 +260,7 @@ async def test_nats_error_cb_logs_structured_exc_type_not_bare_str(caplog):
         patch("uvicorn.Server", return_value=mock_server),
         patch("cio.main.attach_logging_handler", return_value=True),
         patch("cio.main.setup_telemetry", return_value=True),
+        patch("cio.main.AlertsConsumer", return_value=AsyncMock()),
         patch("cio.main.NATSListener") as MockNATSListener,
         patch("cio.main.NATS", return_value=mock_nc),
         patch("redis.asyncio.from_url", return_value=mock_redis),
@@ -336,6 +338,7 @@ def _enter_main_collaborator_patches(stack: ExitStack) -> dict:
     stack.enter_context(patch("uvicorn.Server", return_value=mock_server))
     stack.enter_context(patch("cio.main.attach_logging_handler", return_value=True))
     stack.enter_context(patch("cio.main.setup_telemetry", return_value=True))
+    stack.enter_context(patch("cio.main.AlertsConsumer", return_value=AsyncMock()))
     mock_listener_cls = stack.enter_context(patch("cio.main.NATSListener"))
     stack.enter_context(patch("redis.asyncio.from_url", return_value=AsyncMock()))
     stack.enter_context(patch("cio.main.ClientFactory"))
