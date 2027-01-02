@@ -5,6 +5,7 @@ import time
 
 from cio.clients.llm_client import DECISION_ID, set_audit_deadline
 from cio.core.alerting.manager import AlertManager
+from cio.core.log_redaction import redact_exception, redact_url
 from cio.core.orchestrator import Orchestrator
 from cio.models import (
     CRITICAL_FAILURE_RESULT,
@@ -88,8 +89,11 @@ class NurseEnforcer:
         # AC 4: Latency Instrumentation via petrosa-otel span
         if tracer:
             span = tracer.start_span("cio.nurse.audit")
-            span.set_attribute("correlation_id", correlation_id)
-            span.set_attribute("symbol", context.trigger_payload.get("symbol", "N/A"))
+            span.set_attribute("correlation_id", redact_url(correlation_id))
+            span.set_attribute(
+                "symbol",
+                redact_url(str(context.trigger_payload.get("symbol", "N/A"))),
+            )
         else:
             span = None
 
@@ -152,7 +156,7 @@ class NurseEnforcer:
 
             if span and Status and StatusCode:
                 span.set_status(Status(StatusCode.ERROR))
-                span.record_exception(e)
+                span.record_exception(redact_exception(e))
                 span.end()
 
             return CRITICAL_FAILURE_RESULT.model_copy(
