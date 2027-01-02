@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 ALERTS_SUBJECT_PATTERN = "alerts.>"
 _EMERGENCY_PREFIX = "alerts.cio.fail_safe."
+STOP_SECONDS = 5
 
 _received = meter.create_counter(
     "cio_alerts_consumer_received_total",
@@ -134,7 +135,10 @@ class AlertsConsumer:
             self._subscription = None
         if self._sender is not None:
             self._sender.cancel()
-            await asyncio.wait([self._sender])  # it names the alert it was sending
+            # Once stopped, it has named the alert it was sending.
+            done, _ = await asyncio.wait([self._sender], timeout=STOP_SECONDS)
+            if not done:
+                logger.error("alerts_consumer.sender_not_stopped")
             self._sender = None
         for waiting_here in (self._urgent, self._others):
             while waiting_here:

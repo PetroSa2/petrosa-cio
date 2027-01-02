@@ -292,6 +292,36 @@ async def test_alerts_of_both_kinds_that_wait_at_a_stop_are_named(
     assert len(failed) == 3
 
 
+async def test_a_stop_does_not_wait_without_end_for_a_send_that_ignores_it(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    sending = asyncio.Event()
+    end = asyncio.Event()
+
+    async def ignores_the_first_cancel(*_: Any, **__: Any) -> bool:
+        sending.set()
+        try:
+            await end.wait()
+        except asyncio.CancelledError:
+            await end.wait()
+        return True
+
+    with (
+        patch.object(TelegramChannel, "send", ignores_the_first_cancel),
+        patch.object(alerts_consumer, "STOP_SECONDS", 0.05, create=True),
+    ):
+        await world.consumer.start()
+        world.deliver(OTHER, "a")
+        await asyncio.wait_for(sending.wait(), SECONDS)
+        world.deliver(emergency("b"), "b")
+        await asyncio.wait_for(world.consumer.stop(), SECONDS)
+
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+        "alerts_consumer.sender_not_stopped",
+        f"alerts_consumer.lost_at_stop subject={emergency('b')}",
+    ]
+
+
 async def test_a_second_start_after_a_reconnect_keeps_one_sender(world: World) -> None:
     world.go_on.clear()
     await world.consumer.start()
